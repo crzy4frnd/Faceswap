@@ -2531,6 +2531,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             put("defaultBrushHardnessPct", p.defaultBrushHardnessPct.toDouble())
             put("defaultTolerance", p.defaultTolerance)
             put("defaultOverlayPct", p.defaultOverlayPct.toDouble())
+            put("hasColorToolV2", true)
+            put("hasCleanOverlayV3", true)
         }
         prefs.edit().putString("cutout_toolbar_prefs_v1", obj.toString()).apply()
     }
@@ -2556,6 +2558,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     runCatching { CutoutToolId.valueOf(arr.getString(i)) }.getOrNull()?.let { parsedEnabled.add(it) }
                 }
             }
+            if (!o.optBoolean("hasColorToolV2", false) && parsedEnabled.isNotEmpty()) {
+                parsedEnabled.add(CutoutToolId.COLOR)
+            }
+            val savedOverlay = o.optDouble("defaultOverlayPct", defaults.defaultOverlayPct.toDouble()).toFloat()
+            val cleanOverlay = if (!o.optBoolean("hasCleanOverlayV3", false) && savedOverlay >= 40f) {
+                0f
+            } else {
+                savedOverlay.coerceIn(0f, 85f)
+            }
             CutoutToolbarPrefs(
                 orderedTools = parsedOrder,
                 enabledTools = if (parsedEnabled.isNotEmpty()) parsedEnabled else defaults.enabledTools,
@@ -2566,10 +2577,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 showCompareButton = o.optBoolean("showCompareButton", defaults.showCompareButton),
                 showBackdropButton = o.optBoolean("showBackdropButton", defaults.showBackdropButton),
                 showMagnifierLoupe = o.optBoolean("showMagnifierLoupe", defaults.showMagnifierLoupe),
-                defaultBrushSizePx = o.optDouble("defaultBrushSizePx", defaults.defaultBrushSizePx.toDouble()).toFloat().coerceIn(6f, 130f),
+                defaultBrushSizePx = o.optDouble("defaultBrushSizePx", defaults.defaultBrushSizePx.toDouble()).toFloat().coerceIn(1f, 130f),
                 defaultBrushHardnessPct = o.optDouble("defaultBrushHardnessPct", defaults.defaultBrushHardnessPct.toDouble()).toFloat().coerceIn(0f, 100f),
-                defaultTolerance = o.optInt("defaultTolerance", defaults.defaultTolerance).coerceIn(10, 75),
-                defaultOverlayPct = o.optDouble("defaultOverlayPct", defaults.defaultOverlayPct.toDouble()).toFloat().coerceIn(0f, 85f)
+                defaultTolerance = o.optInt("defaultTolerance", defaults.defaultTolerance).coerceIn(4, 90),
+                defaultOverlayPct = cleanOverlay
             )
         } catch (_: Exception) {
             CutoutToolbarPrefs()

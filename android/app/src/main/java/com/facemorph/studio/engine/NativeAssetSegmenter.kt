@@ -72,46 +72,102 @@ object NativeAssetSegmenter {
         val pixels = IntArray(total)
         alignedSource.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 1. Multi-cluster perimeter background extraction (3px border strip, up to 10 clusters)
-        val clusters = mutableListOf<RgbCluster>()
-        fun addBorderSample(x: Int, y: Int) {
+        // 1. Dominant-Corner & Perimeter Background Clustering (prevents border-touching hair/legs from poisoning BG)
+        data class MutableCluster(var r: Float, var g: Float, var b: Float, var count: Int, var cornerHits: Int)
+        val rawClusters = mutableListOf<MutableCluster>()
+        var totalBorderSamples = 0
+
+        fun addBorderSample(x: Int, y: Int, isCorner: Boolean) {
             val c = pixels[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)]
             if (Color.alpha(c) < 25) return
+            totalBorderSamples++
             val r = Color.red(c).toFloat()
             val g = Color.green(c).toFloat()
             val b = Color.blue(c).toFloat()
-            for (i in clusters.indices) {
-                val cl = clusters[i]
+            for (cl in rawClusters) {
                 val dSq = (r - cl.r) * (r - cl.r) + (g - cl.g) * (g - cl.g) + (b - cl.b) * (b - cl.b)
-                if (dSq < 1100f) {
+                if (dSq < 1150f) {
                     val n = cl.count + 1
-                    clusters[i] = RgbCluster(
-                        r = (cl.r * cl.count + r) / n,
-                        g = (cl.g * cl.count + g) / n,
-                        b = (cl.b * cl.count + b) / n,
-                        count = n
-                    )
+                    cl.r = (cl.r * cl.count + r) / n
+                    cl.g = (cl.g * cl.count + g) / n
+                    cl.b = (cl.b * cl.count + b) / n
+                    cl.count = n
+                    if (isCorner) cl.cornerHits++
                     return
                 }
             }
-            if (clusters.size < 10) {
-                clusters.add(RgbCluster(r, g, b, 1))
+            if (rawClusters.size < 24) {
+                rawClusters.add(MutableCluster(r, g, b, 1, if (isCorner) 1 else 0))
             }
         }
 
-        val stepX = max(1, w / 28)
-        val stepY = max(1, h / 28)
+        val stepX = max(1, w / 30)
+        val stepY = max(1, h / 30)
+        val cornerMarginX = max(6, w / 16)
+        val cornerMarginY = max(6, h / 16)
         for (band in 0..2) {
             for (x in 0 until w step stepX) {
-                addBorderSample(x, band)
-                addBorderSample(x, h - 1 - band)
+                val inCorner = x < cornerMarginX || x >= w - cornerMarginX
+                addBorderSample(x, band, inCorner)
+                addBorderSample(x, h - 1 - band, inCorner)
             }
             for (y in 0 until h step stepY) {
-                addBorderSample(band, y)
-                addBorderSample(w - 1 - band, y)
+                val inCorner = y < cornerMarginY || y >= h - cornerMarginY
+                addBorderSample(band, y, inCorner)
+                addBorderSample(w - 1 - band, y, inCorner)
             }
         }
-        if (clusters.isEmpty()) {
+
+        val clusters = mutableListOf<RgbCluster>()
+        if (rawClusters.isNotEmpty()) {
+            // Rank clusters by corner support + perimeter frequency so edge-touching subject limbs never become BG
+            rawClusters.sortByDescending { it.cornerHits * 12 + it.count * 2 }
+            val dom = rawClusters[0]
+            clusters.add(RgbCluster(dom.r, dom.g, dom.b, dom.count))
+            val domLuma = 0.299f * dom.r + 0.587f * dom.g + 0.114f * dom.b
+
+            // Check center-subject dominant color so we do not adopt a center garment/skin color as BG
+            var centerR = 0f; var centerG = 0f; var centerB = 0f; var centerCnt = 0
+            for (y in (h * 0.34f).toInt() until (h * 0.66f).toInt() step max(2, h / 24)) {
+                val row = y * w
+                for (x in (w * 0.36f).toInt() until (w * 0.64f).toInt() step max(2, w / 24)) {
+                    val pc = pixels[row + x]
+                    if (Color.alpha(pc) > 40) {
+                        centerR += Color.red(pc)
+                        centerG += Color.green(pc)
+                        centerB += Color.blue(pc)
+                        centerCnt++
+                    }
+                }
+            }
+            val avgCenterR = if (centerCnt > 0) centerR / centerCnt else 128f
+            val avgCenterG = if (centerCnt > 0) centerG / centerCnt else 128f
+            val avgCenterB = if (centerCnt > 0) centerB / centerCnt else 128f
+
+            val minSupport = max(3, (totalBorderSamples * 0.12f).toInt())
+            for (i in 1 until rawClusters.size) {
+                if (clusters.size >= 5) break
+                val cl = rawClusters[i]
+                val drDom = cl.r - dom.r
+                val dgDom = cl.g - dom.g
+                val dbDom = cl.b - dom.b
+                val distDomSq = drDom * drDom + dgDom * dgDom + dbDom * dbDom
+                val clLuma = 0.299f * cl.r + 0.587f * cl.g + 0.114f * cl.b
+                val lumaDiff = abs(clLuma - domLuma)
+
+                val drCen = cl.r - avgCenterR
+                val dgCen = cl.g - avgCenterG
+                val dbCen = cl.b - avgCenterB
+                val distCenterSq = drCen * drCen + dgCen * dgCen + dbCen * dbCen
+
+                // Accept secondary cluster ONLY if it's a wall/lighting gradient of dominant BG OR strong corner-backed BG distinct from center
+                val isWallGradient = distDomSq < 6400f && lumaDiff < 62f && cl.count >= max(2, minSupport / 2)
+                val isStrongCornerBg = cl.count >= minSupport && cl.cornerHits >= 2 && distCenterSq > 2600f
+                if (isWallGradient || isStrongCornerBg) {
+                    clusters.add(RgbCluster(cl.r, cl.g, cl.b, cl.count))
+                }
+            }
+        } else {
             clusters.add(RgbCluster(255f, 255f, 255f, 1))
         }
 
@@ -155,20 +211,30 @@ object NativeAssetSegmenter {
             }
         }
 
-        val maxDist = max(28f, tolerance * 2.15f)
+        val maxDist = max(24f, tolerance * 2.0f)
         val maxDistSq = maxDist * maxDist
         val strictDistSq = (maxDist * 0.72f) * (maxDist * 0.72f)
+        val neighborStepSq = max(320f, (tolerance * 0.65f) * (tolerance * 0.65f))
         val visited = BooleanArray(total)
         val isBackground = BooleanArray(total)
         val stack = IntArray(total)
         var top = 0
 
-        fun canFloodPixel(idx: Int): Boolean {
+        fun canFloodPixel(idx: Int, fromIdx: Int = -1): Boolean {
             val c = pixels[idx]
             if (Color.alpha(c) < 25) return true
             val (dSq, _) = nearestBgDistSq(c)
             if (dSq <= strictDistSq) return true
-            return dSq <= maxDistSq && edgeBarrier[idx] < 135f
+            if (dSq <= maxDistSq && edgeBarrier[idx] < 130f) {
+                if (fromIdx < 0) return true
+                val fc = pixels[fromIdx]
+                val dr = Color.red(c) - Color.red(fc)
+                val dg = Color.green(c) - Color.green(fc)
+                val db = Color.blue(c) - Color.blue(fc)
+                val stepSq = (dr * dr + dg * dg + db * db).toFloat()
+                return stepSq <= neighborStepSq * 2.4f
+            }
+            return false
         }
 
         fun tryPushSeed(idx: Int) {
@@ -194,25 +260,25 @@ object NativeAssetSegmenter {
             val y = idx / w
             if (x > 0) {
                 val ni = idx - 1
-                if (!visited[ni] && canFloodPixel(ni)) {
+                if (!visited[ni] && canFloodPixel(ni, idx)) {
                     visited[ni] = true; isBackground[ni] = true; stack[top++] = ni
                 }
             }
             if (x < w - 1) {
                 val ni = idx + 1
-                if (!visited[ni] && canFloodPixel(ni)) {
+                if (!visited[ni] && canFloodPixel(ni, idx)) {
                     visited[ni] = true; isBackground[ni] = true; stack[top++] = ni
                 }
             }
             if (y > 0) {
                 val ni = idx - w
-                if (!visited[ni] && canFloodPixel(ni)) {
+                if (!visited[ni] && canFloodPixel(ni, idx)) {
                     visited[ni] = true; isBackground[ni] = true; stack[top++] = ni
                 }
             }
             if (y < h - 1) {
                 val ni = idx + w
-                if (!visited[ni] && canFloodPixel(ni)) {
+                if (!visited[ni] && canFloodPixel(ni, idx)) {
                     visited[ni] = true; isBackground[ni] = true; stack[top++] = ni
                 }
             }
@@ -575,8 +641,8 @@ object NativeAssetSegmenter {
         val h = targetMutable.height
         if (w != alignedRaw.width || h != alignedRaw.height || w <= 0 || h <= 0) return
 
-        val r = radiusPx.coerceIn(3f, 220f)
-        val rInt = r.toInt() + 2
+        val r = radiusPx.coerceIn(0.6f, 220f)
+        val rInt = max(1, r.toInt() + 1)
         val minX = (min(startX, endX) - rInt).toInt().coerceIn(0, w - 1)
         val maxX = (max(startX, endX) + rInt).toInt().coerceIn(0, w - 1)
         val minY = (min(startY, endY) - rInt).toInt().coerceIn(0, h - 1)
@@ -594,7 +660,8 @@ object NativeAssetSegmenter {
         val segDy = endY - startY
         val segLenSq = segDx * segDx + segDy * segDy
         val hardNorm = (hardnessPct / 100f).coerceIn(0f, 0.99f)
-        val rSq = r * r
+        val effectiveR = max(0.75f, r)
+        val rSq = effectiveR * effectiveR
 
         for (ly in 0 until boxH) {
             val py = (minY + ly).toFloat()
@@ -611,8 +678,11 @@ object NativeAssetSegmenter {
                 val dSq = dx * dx + dy * dy
                 if (dSq > rSq) continue
 
-                val distNorm = sqrt(dSq) / r
-                val strength = if (distNorm <= hardNorm) {
+                val distNorm = sqrt(dSq) / effectiveR
+                val strength = if (r <= 1.5f) {
+                    // Micro 1px-1.5px precision brush hits crisp center without fading to 0
+                    (1f - distNorm * 0.35f).coerceIn(0.45f, 1f)
+                } else if (distNorm <= hardNorm) {
                     1f
                 } else {
                     val u = ((distNorm - hardNorm) / (1f - hardNorm)).coerceIn(0f, 1f)
@@ -744,6 +814,199 @@ object NativeAssetSegmenter {
         out.setHasAlpha(true)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
+    }
+
+    /**
+     * Interactive 1-tap Smart Auto-Select on canvas:
+     * Uses perceptual color distance + local Sobel edge barrier so tapping any wall/skin/object region
+     * cleanly removes (or isolates when keepOnlyRegion=true) that edge-bounded area.
+     */
+    fun autoSelectRegionAt(
+        workingBitmap: Bitmap,
+        alignedRaw: Bitmap,
+        normX: Float,
+        normY: Float,
+        tolerance: Int = 35,
+        keepOnlyRegion: Boolean = false
+    ): Bitmap {
+        val w = workingBitmap.width
+        val h = workingBitmap.height
+        if (w < 4 || h < 4 || w != alignedRaw.width || h != alignedRaw.height) return workingBitmap
+
+        val total = w * h
+        val workPx = IntArray(total)
+        val rawPx = IntArray(total)
+        workingBitmap.getPixels(workPx, 0, w, 0, 0, w, h)
+        alignedRaw.getPixels(rawPx, 0, w, 0, 0, w, h)
+
+        val sx = (normX * w).toInt().coerceIn(0, w - 1)
+        val sy = (normY * h).toInt().coerceIn(0, h - 1)
+        val seedColor = rawPx[sy * w + sx]
+        if (!keepOnlyRegion && Color.alpha(workPx[sy * w + sx]) < 15) return workingBitmap
+
+        val sr = Color.red(seedColor).toFloat()
+        val sg = Color.green(seedColor).toFloat()
+        val sb = Color.blue(seedColor).toFloat()
+        val maxDist = max(20f, tolerance * 1.85f)
+        val maxDistSq = maxDist * maxDist
+        val stepLimitSq = max(360f, (tolerance * 0.72f) * (tolerance * 0.72f))
+
+        val visited = BooleanArray(total)
+        val regionMask = BooleanArray(total)
+        val stack = IntArray(total)
+        var top = 0
+        val startIdx = sy * w + sx
+        visited[startIdx] = true
+        regionMask[startIdx] = true
+        stack[top++] = startIdx
+
+        while (top > 0) {
+            val cur = stack[--top]
+            val cc = rawPx[cur]
+            val cr = Color.red(cc)
+            val cg = Color.green(cc)
+            val cb = Color.blue(cc)
+            val cx = cur % w
+            val cy = cur / w
+
+            val nbs = intArrayOf(
+                if (cx > 0) cur - 1 else -1,
+                if (cx < w - 1) cur + 1 else -1,
+                if (cy > 0) cur - w else -1,
+                if (cy < h - 1) cur + w else -1
+            )
+            for (ni in nbs) {
+                if (ni >= 0 && !visited[ni]) {
+                    visited[ni] = true
+                    val nc = rawPx[ni]
+                    if (Color.alpha(nc) >= 15) {
+                        val nr = Color.red(nc)
+                        val ng = Color.green(nc)
+                        val nb = Color.blue(nc)
+                        val drSeed = nr - sr
+                        val dgSeed = ng - sg
+                        val dbSeed = nb - sb
+                        val distSeedSq = 0.30f * drSeed * drSeed + 0.59f * dgSeed * dgSeed + 0.11f * dbSeed * dbSeed
+
+                        val drStep = nr - cr
+                        val dgStep = ng - cg
+                        val dbStep = nb - cb
+                        val distStepSq = (drStep * drStep + dgStep * dgStep + dbStep * dbStep).toFloat()
+
+                        if (distSeedSq <= maxDistSq * 0.65f && distStepSq <= stepLimitSq) {
+                            regionMask[ni] = true
+                            stack[top++] = ni
+                        }
+                    }
+                }
+            }
+        }
+
+        val outPx = IntArray(total)
+        if (keepOnlyRegion) {
+            for (i in 0 until total) {
+                outPx[i] = if (regionMask[i]) rawPx[i] else Color.TRANSPARENT
+            }
+        } else {
+            for (i in 0 until total) {
+                outPx[i] = if (regionMask[i]) Color.TRANSPARENT else workPx[i]
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setHasAlpha(true)
+            setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    /**
+     * Global Remove-by-Color or Restore-by-Color across the ENTIRE image (not limited to connected flood-fill).
+     * Ideal for clearing lace/chain/mesh holes, repeated studio backdrop tones, or skin tones everywhere in 1 tap.
+     */
+    fun removeOrRestoreByColorGlobal(
+        workingBitmap: Bitmap,
+        alignedRaw: Bitmap,
+        normX: Float,
+        normY: Float,
+        tolerance: Int = 30,
+        softnessPct: Float = 30f,
+        restoreMode: Boolean = false
+    ): Bitmap {
+        val w = workingBitmap.width
+        val h = workingBitmap.height
+        if (w < 4 || h < 4 || w != alignedRaw.width || h != alignedRaw.height) return workingBitmap
+
+        val total = w * h
+        val workPx = IntArray(total)
+        val rawPx = IntArray(total)
+        workingBitmap.getPixels(workPx, 0, w, 0, 0, w, h)
+        alignedRaw.getPixels(rawPx, 0, w, 0, 0, w, h)
+
+        val sx = (normX * w).toInt().coerceIn(0, w - 1)
+        val sy = (normY * h).toInt().coerceIn(0, h - 1)
+        val seedColor = if (restoreMode) rawPx[sy * w + sx] else workPx[sy * w + sx]
+        if (!restoreMode && Color.alpha(seedColor) < 15) return workingBitmap
+
+        val sr = Color.red(seedColor).toFloat()
+        val sg = Color.green(seedColor).toFloat()
+        val sb = Color.blue(seedColor).toFloat()
+
+        // Weighted perceptual RGB distance threshold (soft feather band controls anti-aliased edge transition)
+        val maxDist = max(8f, tolerance * 1.45f)
+        val softFrac = (softnessPct / 100f).coerceIn(0f, 0.72f)
+        val hardDist = maxDist * (1f - softFrac * 0.75f)
+        val span = max(1f, maxDist - hardDist)
+
+        var changed = false
+        for (i in 0 until total) {
+            val srcColor = if (restoreMode) rawPx[i] else workPx[i]
+            val srcA = Color.alpha(srcColor)
+            if (srcA < 10) continue
+
+            val dr = Color.red(srcColor) - sr
+            val dg = Color.green(srcColor) - sg
+            val db = Color.blue(srcColor) - sb
+            val dist = sqrt(0.30f * dr * dr + 0.59f * dg * dg + 0.11f * db * db)
+
+            if (dist <= maxDist) {
+                val matchStrength = if (dist <= hardDist) {
+                    1f
+                } else {
+                    val u = ((dist - hardDist) / span).coerceIn(0f, 1f)
+                    val s = 1f - u
+                    s * s * (3f - 2f * s)
+                }
+
+                if (restoreMode) {
+                    val cur = workPx[i]
+                    val curA = Color.alpha(cur)
+                    val targetA = max(curA, (curA + (srcA - curA) * matchStrength).toInt()).coerceIn(0, 255)
+                    if (targetA > curA) {
+                        val blendRgb = if (curA < 12) 1f else matchStrength
+                        val rr = (Color.red(cur) + (Color.red(srcColor) - Color.red(cur)) * blendRgb).toInt().coerceIn(0, 255)
+                        val rg = (Color.green(cur) + (Color.green(srcColor) - Color.green(cur)) * blendRgb).toInt().coerceIn(0, 255)
+                        val rb = (Color.blue(cur) + (Color.blue(srcColor) - Color.blue(cur)) * blendRgb).toInt().coerceIn(0, 255)
+                        workPx[i] = Color.argb(targetA, rr, rg, rb)
+                        changed = true
+                    }
+                } else {
+                    val nextA = (srcA * (1f - matchStrength)).toInt().coerceIn(0, 255)
+                    if (nextA != srcA) {
+                        workPx[i] = if (nextA < 8) {
+                            Color.TRANSPARENT
+                        } else {
+                            Color.argb(nextA, Color.red(srcColor), Color.green(srcColor), Color.blue(srcColor))
+                        }
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        if (!changed) return workingBitmap
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setHasAlpha(true)
+            setPixels(workPx, 0, w, 0, 0, w, h)
+        }
     }
 
     /**

@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Colorize
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Flip
@@ -64,6 +65,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.TouchApp
@@ -150,6 +152,7 @@ private fun iconForTool(tool: CutoutToolId): ImageVector = when (tool) {
     CutoutToolId.RESTORE -> Icons.Default.Brush
     CutoutToolId.ERASE -> Icons.Default.ContentCut
     CutoutToolId.MAGIC -> Icons.Default.TouchApp
+    CutoutToolId.COLOR -> Icons.Default.Colorize
     CutoutToolId.PAN -> Icons.Default.PanTool
 }
 
@@ -176,6 +179,9 @@ fun CustomAssetDialog(
     var tolerance by remember { mutableIntStateOf(toolbarPrefs.defaultTolerance) }
     var removeStrayObjects by remember { mutableStateOf(true) }
     var preserveDetails by remember { mutableStateOf(false) }
+    var autoKeepOnlyRegion by remember { mutableStateOf(false) }
+    var colorSoftnessPct by remember { mutableFloatStateOf(30f) }
+    var colorRestoreMode by remember { mutableStateOf(false) }
 
     // Manual brush & overlay controls
     val visibleTools = remember(toolbarPrefs) {
@@ -187,7 +193,7 @@ fun CustomAssetDialog(
             if (CutoutToolId.ERASE in visibleTools) CutoutToolId.ERASE else visibleTools.first()
         )
     }
-    var brushSizePx by remember { mutableFloatStateOf(toolbarPrefs.defaultBrushSizePx) }
+    var brushSizePx by remember { mutableFloatStateOf(toolbarPrefs.defaultBrushSizePx.coerceIn(1f, 130f)) }
     var brushHardnessPct by remember { mutableFloatStateOf(toolbarPrefs.defaultBrushHardnessPct) }
     var overlayOpacityPct by remember { mutableFloatStateOf(toolbarPrefs.defaultOverlayPct) }
     var backdropMode by remember { mutableStateOf(CanvasBackdropMode.CHECKER) }
@@ -296,8 +302,26 @@ fun CustomAssetDialog(
         multiTapHudLabel = "Edges Polished"
     }
 
+    fun previewAutoCutout(targetTol: Int = tolerance) {
+        val raw = alignedRawBitmap ?: return
+        activeDraftBitmap = NativeAssetSegmenter.extractTransparentAssetUncropped(
+            alignedSource = raw,
+            tolerance = targetTol,
+            removeExtraneousObjects = removeStrayObjects,
+            preserveInnerDetails = preserveDetails
+        )
+        strokeRevision++
+    }
+
+    fun commitAutoDraftIfPresent() {
+        val draft = activeDraftBitmap ?: return
+        activeDraftBitmap = null
+        pushUndoSnapshot(draft)
+    }
+
     fun rerunAutoCutout() {
         val raw = alignedRawBitmap ?: return
+        activeDraftBitmap = null
         val next = NativeAssetSegmenter.extractTransparentAssetUncropped(
             alignedSource = raw,
             tolerance = tolerance,
@@ -305,6 +329,8 @@ fun CustomAssetDialog(
             preserveInnerDetails = preserveDetails
         )
         pushUndoSnapshot(next)
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        multiTapHudLabel = "Auto Cutout (Cutoff $tolerance)"
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -785,6 +811,9 @@ fun CustomAssetDialog(
                 val latestBrushSize by rememberUpdatedState(brushSizePx)
                 val latestHardness by rememberUpdatedState(brushHardnessPct)
                 val latestTolerance by rememberUpdatedState(tolerance)
+                val latestColorSoftness by rememberUpdatedState(colorSoftnessPct)
+                val latestColorRestore by rememberUpdatedState(colorRestoreMode)
+                val latestAutoKeepOnly by rememberUpdatedState(autoKeepOnlyRegion)
                 val latestZoom by rememberUpdatedState(zoom)
                 val latestPan by rememberUpdatedState(pan)
 
@@ -969,14 +998,20 @@ fun CustomAssetDialog(
                                             var prevCentroid: Offset? = null
                                             var prevSpan = 0f
                                             var prevSinglePos = downPos
+                                            var lastAimPos = downPos
 
-                                            // Show Fingertip Magnifier Loupe immediately when touching with Brush or Magic Wand
-                                            if (latestTool == CutoutToolId.RESTORE || latestTool == CutoutToolId.ERASE || latestTool == CutoutToolId.MAGIC) {
+                                            // Show Fingertip Magnifier Loupe immediately when touching with precision tools
+                                            val usesLoupe = latestTool == CutoutToolId.RESTORE ||
+                                                latestTool == CutoutToolId.ERASE ||
+                                                latestTool == CutoutToolId.MAGIC ||
+                                                latestTool == CutoutToolId.COLOR ||
+                                                latestTool == CutoutToolId.AUTO
+                                            if (usesLoupe) {
                                                 latestWorking?.let { w ->
                                                     val initImg = screenToImg(downPos, size, w)
                                                     loupeTouchScreenPos = downPos
                                                     loupeTouchImgPos = initImg
-                                                    if (latestTool != CutoutToolId.MAGIC) {
+                                                    if (latestTool == CutoutToolId.RESTORE || latestTool == CutoutToolId.ERASE) {
                                                         brushCursorImg = initImg
                                                     }
                                                 }
@@ -1041,7 +1076,7 @@ fun CustomAssetDialog(
                                                                 }
 
                                                                 CutoutToolId.MAGIC -> {
-                                                                    val pt = screenToImg(downPos, size, work)
+                                                                    val pt = screenToImg(lastAimPos, size, work)
                                                                     val nx = (pt.x / work.width.toFloat()).coerceIn(0f, 1f)
                                                                     val ny = (pt.y / work.height.toFloat()).coerceIn(0f, 1f)
                                                                     val updated = NativeAssetSegmenter.removeConnectedRegionAt(
@@ -1052,10 +1087,59 @@ fun CustomAssetDialog(
                                                                     )
                                                                     if (updated !== work) {
                                                                         pushUndoSnapshot(updated)
+                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                        multiTapHudLabel = "Magic Erased (Tol $latestTolerance)"
                                                                     }
                                                                 }
 
-                                                                CutoutToolId.PAN, CutoutToolId.AUTO -> {
+                                                                CutoutToolId.COLOR -> {
+                                                                    val pt = screenToImg(lastAimPos, size, work)
+                                                                    val nx = (pt.x / work.width.toFloat()).coerceIn(0f, 1f)
+                                                                    val ny = (pt.y / work.height.toFloat()).coerceIn(0f, 1f)
+                                                                    val updated = NativeAssetSegmenter.removeOrRestoreByColorGlobal(
+                                                                        workingBitmap = work,
+                                                                        alignedRaw = raw,
+                                                                        normX = nx,
+                                                                        normY = ny,
+                                                                        tolerance = latestTolerance,
+                                                                        softnessPct = latestColorSoftness,
+                                                                        restoreMode = latestColorRestore
+                                                                    )
+                                                                    if (updated !== work) {
+                                                                        pushUndoSnapshot(updated)
+                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                        multiTapHudLabel = if (latestColorRestore) {
+                                                                            "Restored Color (Tol $latestTolerance)"
+                                                                        } else {
+                                                                            "Removed Color (Tol $latestTolerance)"
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                CutoutToolId.AUTO -> {
+                                                                    val pt = screenToImg(lastAimPos, size, work)
+                                                                    val nx = (pt.x / work.width.toFloat()).coerceIn(0f, 1f)
+                                                                    val ny = (pt.y / work.height.toFloat()).coerceIn(0f, 1f)
+                                                                    val updated = NativeAssetSegmenter.autoSelectRegionAt(
+                                                                        workingBitmap = work,
+                                                                        alignedRaw = raw,
+                                                                        normX = nx,
+                                                                        normY = ny,
+                                                                        tolerance = latestTolerance,
+                                                                        keepOnlyRegion = latestAutoKeepOnly
+                                                                    )
+                                                                    if (updated !== work) {
+                                                                        pushUndoSnapshot(updated)
+                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                        multiTapHudLabel = if (latestAutoKeepOnly) {
+                                                                            "Auto Isolated Subject"
+                                                                        } else {
+                                                                            "Auto Area Removed"
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                CutoutToolId.PAN -> {
                                                                     val dt = downTime - lastTapTimeMs
                                                                     val distPrev = hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y)
                                                                     if (dt in 40L..320L && distPrev < 64f) {
@@ -1187,6 +1271,26 @@ fun CustomAssetDialog(
                                                                 ch.consume()
                                                             }
 
+                                                            CutoutToolId.MAGIC, CutoutToolId.COLOR, CutoutToolId.AUTO -> {
+                                                                if (zoom > 1.04f && distMoved > 12f) {
+                                                                    hadSingleStroke = true
+                                                                    tapCandidate = false
+                                                                    loupeTouchScreenPos = null
+                                                                    loupeTouchImgPos = null
+                                                                    val delta = pos - prevSinglePos
+                                                                    applyViewportTransform(pos, delta, 1f, size)
+                                                                    ch.consume()
+                                                                } else {
+                                                                    // Slide fingertip with live Magnifier Loupe aiming, then trigger on release!
+                                                                    tapCandidate = true
+                                                                    lastAimPos = pos
+                                                                    val aimImg = screenToImg(pos, size, work)
+                                                                    loupeTouchScreenPos = pos
+                                                                    loupeTouchImgPos = aimImg
+                                                                    ch.consume()
+                                                                }
+                                                            }
+
                                                             else -> {
                                                                 if (zoom > 1.04f && distMoved > 8f) {
                                                                     hadSingleStroke = true
@@ -1235,7 +1339,7 @@ fun CustomAssetDialog(
                                 if (cursor != null && (activeTool == CutoutToolId.RESTORE || activeTool == CutoutToolId.ERASE)) {
                                     val sx = left + cursor.x * scale
                                     val sy = top + cursor.y * scale
-                                    val outerR = (brushSizePx * scale).coerceAtLeast(8f)
+                                    val outerR = (brushSizePx * scale).coerceAtLeast(2f)
                                     val innerR = outerR * (brushHardnessPct / 100f).coerceIn(0.05f, 0.98f)
                                     val ringColor = if (activeTool == CutoutToolId.RESTORE) Color(0xFF34D399) else Color(0xFFF43F5E)
                                     drawCircle(
@@ -1258,7 +1362,11 @@ fun CustomAssetDialog(
                                 if (toolbarPrefs.showMagnifierLoupe &&
                                     lScreen != null &&
                                     lImg != null &&
-                                    (activeTool == CutoutToolId.RESTORE || activeTool == CutoutToolId.ERASE || activeTool == CutoutToolId.MAGIC)
+                                    (activeTool == CutoutToolId.RESTORE ||
+                                        activeTool == CutoutToolId.ERASE ||
+                                        activeTool == CutoutToolId.MAGIC ||
+                                        activeTool == CutoutToolId.COLOR ||
+                                        activeTool == CutoutToolId.AUTO)
                                 ) {
                                     val loupeR = 62.dp.toPx()
                                     val edgePad = 10.dp.toPx()
@@ -1319,23 +1427,45 @@ fun CustomAssetDialog(
                                     val loupeAccent = when (activeTool) {
                                         CutoutToolId.RESTORE -> Color(0xFF34D399)
                                         CutoutToolId.ERASE -> Color(0xFFF43F5E)
+                                        CutoutToolId.COLOR -> {
+                                            val sampleSrc = if (colorRestoreMode) raw else activeCut
+                                            val sx = lImg.x.toInt().coerceIn(0, sampleSrc.width - 1)
+                                            val sy = lImg.y.toInt().coerceIn(0, sampleSrc.height - 1)
+                                            val px = sampleSrc.getPixel(sx, sy)
+                                            if (android.graphics.Color.alpha(px) > 20) Color(px) else Color(0xFFF59E0B)
+                                        }
+                                        CutoutToolId.AUTO -> Color(0xFF22D3EE)
                                         else -> Color(0xFFA78BFA)
                                     }
 
                                     if (activeTool == CutoutToolId.RESTORE || activeTool == CutoutToolId.ERASE) {
-                                        val magR = (brushSizePx * loupeScale).coerceIn(4f, loupeR * 0.92f)
+                                        val magR = (brushSizePx * loupeScale).coerceIn(2f, loupeR * 0.92f)
                                         drawCircle(
                                             color = loupeAccent,
                                             radius = magR,
                                             center = Offset(lx, ly),
                                             style = Stroke(width = 2.2f)
                                         )
-                                        val magInnerR = (magR * (brushHardnessPct / 100f)).coerceIn(2f, magR)
+                                        val magInnerR = (magR * (brushHardnessPct / 100f)).coerceIn(1f, magR)
                                         drawCircle(
                                             color = Color.White.copy(alpha = 0.6f),
                                             radius = magInnerR,
                                             center = Offset(lx, ly),
                                             style = Stroke(width = 1f)
+                                        )
+                                    } else if (activeTool == CutoutToolId.COLOR) {
+                                        // Live sampled color preview ring inside loupe
+                                        drawCircle(
+                                            color = Color.White,
+                                            radius = 12.dp.toPx(),
+                                            center = Offset(lx, ly),
+                                            style = Stroke(width = 2f)
+                                        )
+                                        drawCircle(
+                                            color = loupeAccent,
+                                            radius = 8.dp.toPx(),
+                                            center = Offset(lx, ly),
+                                            style = Stroke(width = 4.5f)
                                         )
                                     }
 
@@ -1344,7 +1474,7 @@ fun CustomAssetDialog(
                                     drawLine(Color.White.copy(alpha = 0.85f), Offset(lx, ly - cross), Offset(lx, ly + cross), strokeWidth = 1.6f)
 
                                     drawCircle(color = Color(0xCC020617), radius = loupeR + 3f, center = Offset(lx, ly), style = Stroke(width = 5f))
-                                    drawCircle(color = loupeAccent, radius = loupeR, center = Offset(lx, ly), style = Stroke(width = 2.6f))
+                                    drawCircle(color = loupeAccent, radius = loupeR, center = Offset(lx, ly), style = Stroke(width = 3.0f))
                                 }
 
                                 if (_rev < 0) drawCircle(Color.Transparent, 0f)
@@ -1368,8 +1498,9 @@ fun CustomAssetDialog(
                                 Icon(Icons.Default.Tune, contentDescription = null, tint = Color(0xFF818CF8), modifier = Modifier.size(14.dp))
                                 Text(
                                     text = when (activeTool) {
-                                        CutoutToolId.RESTORE, CutoutToolId.ERASE -> "${activeTool.defaultLabel} · ${brushSizePx.toInt()}px"
+                                        CutoutToolId.RESTORE, CutoutToolId.ERASE -> "${activeTool.defaultLabel} · ${brushSizePx.roundToInt()}px"
                                         CutoutToolId.MAGIC -> "Magic · Tol $tolerance"
+                                        CutoutToolId.COLOR -> if (colorRestoreMode) "Restore Color · Tol $tolerance" else "Remove Color · Tol $tolerance"
                                         CutoutToolId.AUTO -> "Auto · Cut $tolerance"
                                         CutoutToolId.PAN -> "Zoom ${(zoom * 100).toInt()}%"
                                     },
@@ -1533,6 +1664,7 @@ fun CustomAssetDialog(
                                 CutoutToolId.RESTORE -> Color(0xFF34D399)
                                 CutoutToolId.ERASE -> Color(0xFFF43F5E)
                                 CutoutToolId.MAGIC -> Color(0xFFA78BFA)
+                                CutoutToolId.COLOR -> Color(0xFFF59E0B)
                                 else -> Color(0xFF22D3EE)
                             }
                             Column(
@@ -1546,7 +1678,7 @@ fun CustomAssetDialog(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 if (qTool == CutoutToolId.RESTORE || qTool == CutoutToolId.ERASE) {
-                                    val previewDiaDp = (brushSizePx * 1.15f).coerceIn(14f, 128f).dp
+                                    val previewDiaDp = (brushSizePx * 1.15f).coerceIn(4f, 128f).dp
                                     Box(
                                         modifier = Modifier.size(134.dp),
                                         contentAlignment = Alignment.Center
@@ -1569,7 +1701,7 @@ fun CustomAssetDialog(
                                         }
                                     }
                                     Text(
-                                        "${qTool.defaultLabel} Size · ${brushSizePx.toInt()} px",
+                                        "${qTool.defaultLabel} Size · ${brushSizePx.roundToInt()} px",
                                         color = Color.White,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
@@ -1664,11 +1796,15 @@ fun CustomAssetDialog(
                                         val isRestore = openTool == CutoutToolId.RESTORE
                                         val accent = if (isRestore) Color(0xFF10B981) else Color(0xFFF43F5E)
                                         CompactToolSlider(
-                                            label = "Size ${brushSizePx.toInt()}",
+                                            label = "Size ${brushSizePx.roundToInt()}px",
                                             value = brushSizePx,
-                                            range = 6f..130f,
+                                            range = 1f..130f,
                                             accent = accent,
-                                            onValueChange = { brushSizePx = it }
+                                            showStepperButtons = true,
+                                            onStepDelta = { d ->
+                                                brushSizePx = (brushSizePx.roundToInt() + d).toFloat().coerceIn(1f, 130f)
+                                            },
+                                            onValueChange = { brushSizePx = it.coerceIn(1f, 130f) }
                                         )
                                         CompactToolSlider(
                                             label = "Hardness ${brushHardnessPct.toInt()}%",
@@ -1709,7 +1845,7 @@ fun CustomAssetDialog(
                                             }
                                         }
                                         Text(
-                                            "Tip: Slide button up/down to resize · 2-finger tap Undo · 3-finger Redo",
+                                            "Tip: Tap -/+ for 1px precision · Slide button up/down to resize · 2-finger Undo",
                                             color = Color(0xFF64748B),
                                             fontSize = 10.sp
                                         )
@@ -1719,16 +1855,37 @@ fun CustomAssetDialog(
                                         CompactToolSlider(
                                             label = "BG Cutoff $tolerance",
                                             value = tolerance.toFloat(),
-                                            range = 10f..75f,
+                                            range = 6f..80f,
                                             accent = Color(0xFF22D3EE),
-                                            onValueChange = { tolerance = it.toInt() }
+                                            showStepperButtons = true,
+                                            onStepDelta = { d ->
+                                                val nextTol = (tolerance + d).coerceIn(6, 80)
+                                                tolerance = nextTol
+                                                previewAutoCutout(nextTol)
+                                                commitAutoDraftIfPresent()
+                                            },
+                                            onValueChange = {
+                                                val nextTol = it.roundToInt().coerceIn(6, 80)
+                                                tolerance = nextTol
+                                                previewAutoCutout(nextTol)
+                                            },
+                                            onValueChangeFinished = {
+                                                commitAutoDraftIfPresent()
+                                            }
                                         )
                                         Row(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             modifier = Modifier.horizontalScroll(rememberScrollState())
                                         ) {
-                                            ActionPill("Apply Auto", Color(0xFF4F46E5), Icons.Default.AutoAwesome) {
+                                            ActionPill("Apply Auto BG", Color(0xFF4F46E5), Icons.Default.AutoAwesome) {
                                                 rerunAutoCutout()
+                                            }
+                                            ActionPill(
+                                                if (autoKeepOnlyRegion) "Tap: Keep Only" else "Tap: Auto Erase",
+                                                if (autoKeepOnlyRegion) Color(0xFF059669) else Color(0xFF0E7490),
+                                                Icons.Default.TouchApp
+                                            ) {
+                                                autoKeepOnlyRegion = !autoKeepOnlyRegion
                                             }
                                             ActionPill("Polish Edges", Color(0xFF0E7490), Icons.Default.AutoAwesome) {
                                                 performEdgePolish()
@@ -1751,6 +1908,7 @@ fun CustomAssetDialog(
                                             }
                                             ActionPill("Keep All", Color(0xFF059669), Icons.Default.RestartAlt) {
                                                 alignedRawBitmap?.let { raw ->
+                                                    activeDraftBitmap = null
                                                     pushUndoSnapshot(raw.copy(Bitmap.Config.ARGB_8888, false))
                                                 }
                                             }
@@ -1763,22 +1921,76 @@ fun CustomAssetDialog(
                                             }
                                             ActionPill("Clear", Color(0xFF7F1D1D), Icons.Default.DeleteSweep) {
                                                 alignedRawBitmap?.let { raw ->
+                                                    activeDraftBitmap = null
                                                     pushUndoSnapshot(NativeAssetSegmenter.createEmptyCutoutBitmap(raw))
                                                 }
                                             }
                                         }
+                                        Text(
+                                            "Slide BG Cutoff for live preview, or tap anywhere on photo to ${if (autoKeepOnlyRegion) "isolate subject" else "auto-cut region"}.",
+                                            color = Color(0xFF94A3B8),
+                                            fontSize = 10.sp
+                                        )
                                     }
 
                                     CutoutToolId.MAGIC -> {
                                         CompactToolSlider(
                                             label = "Wand Tol $tolerance",
                                             value = tolerance.toFloat(),
-                                            range = 10f..75f,
+                                            range = 4f..90f,
                                             accent = Color(0xFFA78BFA),
-                                            onValueChange = { tolerance = it.toInt() }
+                                            showStepperButtons = true,
+                                            onStepDelta = { d -> tolerance = (tolerance + d).coerceIn(4, 90) },
+                                            onValueChange = { tolerance = it.roundToInt().coerceIn(4, 90) }
                                         )
                                         Text(
-                                            "Tap enclosed color regions (collar, chain links, background gaps) to erase.",
+                                            "Hold & aim or tap an enclosed area (collar, pocket, shadow gap) to erase connected pixels.",
+                                            color = Color(0xFF94A3B8),
+                                            fontSize = 10.sp
+                                        )
+                                    }
+
+                                    CutoutToolId.COLOR -> {
+                                        CompactToolSlider(
+                                            label = "Color Tol $tolerance",
+                                            value = tolerance.toFloat(),
+                                            range = 4f..90f,
+                                            accent = Color(0xFFF59E0B),
+                                            showStepperButtons = true,
+                                            onStepDelta = { d -> tolerance = (tolerance + d).coerceIn(4, 90) },
+                                            onValueChange = { tolerance = it.roundToInt().coerceIn(4, 90) }
+                                        )
+                                        CompactToolSlider(
+                                            label = "Edge Soft ${colorSoftnessPct.toInt()}%",
+                                            value = colorSoftnessPct,
+                                            range = 0f..100f,
+                                            accent = Color(0xFF38BDF8),
+                                            onValueChange = { colorSoftnessPct = it }
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                                        ) {
+                                            ActionPill(
+                                                if (colorRestoreMode) "Mode: Restore Color" else "Mode: Erase Color",
+                                                if (colorRestoreMode) Color(0xFF059669) else Color(0xFFD97706),
+                                                Icons.Default.Colorize
+                                            ) {
+                                                colorRestoreMode = !colorRestoreMode
+                                            }
+                                            ActionPill("Invert Cutout", Color(0xFF334155), Icons.Default.Flip) {
+                                                val raw = alignedRawBitmap
+                                                val cur = workingBitmap
+                                                if (raw != null && cur != null) {
+                                                    pushUndoSnapshot(NativeAssetSegmenter.invertCutoutBitmap(raw, cur))
+                                                }
+                                            }
+                                            ActionPill("Polish Edges", Color(0xFF0E7490), Icons.Default.AutoAwesome) {
+                                                performEdgePolish()
+                                            }
+                                        }
+                                        Text(
+                                            "Tap or hold-and-aim any color to remove all matching pixels across the entire image.",
                                             color = Color(0xFF94A3B8),
                                             fontSize = 10.sp
                                         )
@@ -1841,6 +2053,7 @@ fun CustomAssetDialog(
                     val latestPrefs by rememberUpdatedState(toolbarPrefs)
                     val latestActiveDockTool by rememberUpdatedState(activeTool)
                     val latestSettingsOpenTool by rememberUpdatedState(settingsOpenForTool)
+                    val latestBrushSizeDock by rememberUpdatedState(brushSizePx)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1867,6 +2080,7 @@ fun CustomAssetDialog(
                                 val tint = when {
                                     selected && tool == CutoutToolId.RESTORE -> Color(0xFF34D399)
                                     selected && tool == CutoutToolId.ERASE -> Color(0xFFF43F5E)
+                                    selected && tool == CutoutToolId.COLOR -> Color(0xFFF59E0B)
                                     selected -> Color(0xFF818CF8)
                                     else -> StudioColors.OnSurfaceMuted
                                 }
@@ -1896,7 +2110,8 @@ fun CustomAssetDialog(
                                             val canQuickDrag = tool == CutoutToolId.RESTORE ||
                                                 tool == CutoutToolId.ERASE ||
                                                 tool == CutoutToolId.AUTO ||
-                                                tool == CutoutToolId.MAGIC
+                                                tool == CutoutToolId.MAGIC ||
+                                                tool == CutoutToolId.COLOR
                                             awaitEachGesture {
                                                 val firstDown = awaitFirstDown(requireUnconsumed = false)
                                                 val startPos = firstDown.position
@@ -1906,6 +2121,7 @@ fun CustomAssetDialog(
                                                 var dragStarted = false
                                                 var longPressFired = false
                                                 var prevY = startPos.y
+                                                var brushAccum = brushSizePx
                                                 var tolAccum = latestTolerance.toFloat()
 
                                                 while (true) {
@@ -1943,13 +2159,15 @@ fun CustomAssetDialog(
                                                             settingsOpenForTool = null
                                                             showCustomizeToolsSheet = false
                                                             quickAdjustTool = tool
+                                                            brushAccum = latestBrushSizeDock
                                                             tolAccum = latestTolerance.toFloat()
                                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                             val upDelta = prevY - ch.position.y
                                                             if (tool == CutoutToolId.RESTORE || tool == CutoutToolId.ERASE) {
-                                                                brushSizePx = (brushSizePx + upDelta * 0.45f).coerceIn(6f, 130f)
+                                                                brushAccum = (brushAccum + upDelta * 0.40f).coerceIn(1f, 130f)
+                                                                brushSizePx = brushAccum
                                                             } else {
-                                                                tolAccum = (tolAccum + upDelta * 0.25f).coerceIn(10f, 75f)
+                                                                tolAccum = (tolAccum + upDelta * 0.25f).coerceIn(4f, 90f)
                                                                 tolerance = tolAccum.roundToInt()
                                                             }
                                                             prevY = ch.position.y
@@ -1965,9 +2183,10 @@ fun CustomAssetDialog(
                                                         if (dragStarted) {
                                                             val upDelta = prevY - ch.position.y
                                                             if (tool == CutoutToolId.RESTORE || tool == CutoutToolId.ERASE) {
-                                                                brushSizePx = (brushSizePx + upDelta * 0.45f).coerceIn(6f, 130f)
+                                                                brushAccum = (brushAccum + upDelta * 0.40f).coerceIn(1f, 130f)
+                                                                brushSizePx = brushAccum
                                                             } else {
-                                                                tolAccum = (tolAccum + upDelta * 0.25f).coerceIn(10f, 75f)
+                                                                tolAccum = (tolAccum + upDelta * 0.25f).coerceIn(4f, 90f)
                                                                 tolerance = tolAccum.roundToInt()
                                                             }
                                                             prevY = ch.position.y
@@ -2006,9 +2225,11 @@ fun CustomAssetDialog(
                                             Text(
                                                 tool.defaultLabel,
                                                 color = if (selected) Color.White else Color(0xFF94A3B8),
-                                                fontSize = if (toolbarPrefs.largeButtons) 11.sp else 10.sp,
+                                                fontSize = if (toolbarPrefs.largeButtons) 10.5.sp else 9.5.sp,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Clip
                                             )
                                         }
                                     }
@@ -2271,19 +2492,35 @@ private fun CompactToolSlider(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     accent: Color,
+    showStepperButtons: Boolean = false,
+    onStepDelta: ((Int) -> Unit)? = null,
+    onValueChangeFinished: (() -> Unit)? = null,
     onValueChange: (Float) -> Unit
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
             label,
             color = Color(0xFFE2E8F0),
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
-            modifier = Modifier.width(96.dp)
+            modifier = Modifier.width(92.dp)
         )
+        if (showStepperButtons && onStepDelta != null) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(StudioColors.SurfaceContainerHigh)
+                    .clickable { onStepDelta(-1) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Remove, contentDescription = "Decrease", tint = Color.White, modifier = Modifier.size(14.dp))
+            }
+        }
         Slider(
             value = value,
             onValueChange = onValueChange,
+            onValueChangeFinished = onValueChangeFinished,
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = accent,
@@ -2294,6 +2531,18 @@ private fun CompactToolSlider(
                 .weight(1f)
                 .height(30.dp)
         )
+        if (showStepperButtons && onStepDelta != null) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(StudioColors.SurfaceContainerHigh)
+                    .clickable { onStepDelta(1) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "Increase", tint = Color.White, modifier = Modifier.size(14.dp))
+            }
+        }
     }
 }
 

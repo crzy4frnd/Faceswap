@@ -236,6 +236,7 @@ enum class CutoutToolId(val defaultLabel: String, val hasSettings: Boolean) {
     RESTORE("Restore", true),
     ERASE("Erase", true),
     MAGIC("Magic", true),
+    COLOR("Color", true),
     PAN("Move", true)
 }
 
@@ -245,6 +246,7 @@ data class CutoutToolbarPrefs(
         CutoutToolId.RESTORE,
         CutoutToolId.ERASE,
         CutoutToolId.MAGIC,
+        CutoutToolId.COLOR,
         CutoutToolId.PAN
     ),
     val enabledTools: Set<CutoutToolId> = CutoutToolId.entries.toSet(),
@@ -255,10 +257,10 @@ data class CutoutToolbarPrefs(
     val showCompareButton: Boolean = true,
     val showBackdropButton: Boolean = true,
     val showMagnifierLoupe: Boolean = true,
-    val defaultBrushSizePx: Float = 36f,
+    val defaultBrushSizePx: Float = 28f,
     val defaultBrushHardnessPct: Float = 70f,
     val defaultTolerance: Int = 35,
-    val defaultOverlayPct: Float = 42f
+    val defaultOverlayPct: Float = 0f
 )
 
 data class SourceFaceScanResult(
