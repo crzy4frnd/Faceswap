@@ -560,7 +560,7 @@ fun BodyPhysicsScreen(viewModel: StudioViewModel) {
             }
 
             // Floating Material 3 Top Action Bar (Hidden in Fullscreen)
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = !isFullScreen,
                 enter = fadeIn(),
                 exit = fadeOut(),
@@ -695,7 +695,7 @@ fun BodyPhysicsScreen(viewModel: StudioViewModel) {
             }
 
             // Minimal Fullscreen Bar
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = isFullScreen,
                 enter = fadeIn(),
                 exit = fadeOut(),

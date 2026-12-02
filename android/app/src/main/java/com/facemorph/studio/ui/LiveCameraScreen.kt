@@ -635,7 +635,7 @@ fun LiveCameraScreen(viewModel: StudioViewModel) {
                         .align(Alignment.BottomCenter)
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = thermalWarning.showPerformanceWarning && config.faceSwapEnabled,
                         enter = fadeIn(),
                         exit = fadeOut()

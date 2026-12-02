@@ -73,9 +73,12 @@ object StudioColors {
     val TextPrimary = Color(0xFFF1F3F9)
     val TextSecondary = Color(0xFFB4BCCF)
     val TextMuted = Color(0xFF7D859B)
+    val OnSurfaceMuted = TextMuted
     val OutlineVariant = Color(0xFF363D50)
+    val OutlineSubtle = OutlineVariant
 
     val FloatingGlass = Color(0xDC161A24)
+    val ScrimOverlay = Color(0xA60A0C10)
 }
 
 val AndroidMaterialColorScheme = darkColorScheme(
