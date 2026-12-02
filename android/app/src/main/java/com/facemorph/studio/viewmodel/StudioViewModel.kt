@@ -171,7 +171,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         loadBuiltInCaches()
     }
 
-    fun setGroupSwapApplyAll(applyAll: Boolean) {
+    fun updateGroupSwapApplyAll(applyAll: Boolean) {
         groupSwapApplyAll = applyAll
         prefs.edit().putBoolean("group_swap_apply_all_v1", applyAll).apply()
     }

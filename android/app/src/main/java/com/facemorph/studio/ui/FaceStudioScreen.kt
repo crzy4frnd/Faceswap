@@ -1833,7 +1833,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                         selected = true,
                                                         selectedContainerColor = if (viewModel.groupSwapApplyAll) StudioColors.TertiaryContainer else StudioColors.PrimaryContainer,
                                                         selectedContentColor = if (viewModel.groupSwapApplyAll) StudioColors.OnTertiaryContainer else StudioColors.OnPrimaryContainer,
-                                                        onClick = { viewModel.setGroupSwapApplyAll(!viewModel.groupSwapApplyAll) }
+                                                        onClick = { viewModel.updateGroupSwapApplyAll(!viewModel.groupSwapApplyAll) }
                                                     )
                                                     if (selFace.assignedProfileId != null) {
                                                         StudioFilterChip(
