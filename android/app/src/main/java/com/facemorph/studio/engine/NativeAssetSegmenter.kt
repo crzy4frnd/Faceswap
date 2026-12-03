@@ -64,13 +64,101 @@ object NativeAssetSegmenter {
         alignedSource: Bitmap,
         tolerance: Int = 35,
         removeExtraneousObjects: Boolean = true,
-        preserveInnerDetails: Boolean = false
+        preserveInnerDetails: Boolean = false,
+        useLocalAi: Boolean = true,
+        clothesOnlyAi: Boolean = false
     ): Bitmap {
         val w = alignedSource.width
         val h = alignedSource.height
         val total = w * h
         val pixels = IntArray(total)
         alignedSource.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        if (useLocalAi && LocalNeuralSegmenter.isReady()) {
+            val aiMask = LocalNeuralSegmenter.segmentAutoForeground(
+                source = alignedSource,
+                clothesOnly = clothesOnlyAi
+            )
+            if (aiMask != null && aiMask.confidence.size == total) {
+                // Map BG Cutoff tolerance (6..80, default 35) to smooth neural threshold band
+                val tolNorm = ((tolerance - 6) / 74f).coerceIn(0f, 1f)
+                val cutoffLow = (0.54f - tolNorm * 0.40f).coerceIn(0.10f, 0.60f)
+                val cutoffHigh = (cutoffLow + 0.24f).coerceIn(cutoffLow + 0.08f, 0.88f)
+                val span = max(0.05f, cutoffHigh - cutoffLow)
+
+                val fgKeep = BooleanArray(total)
+                val outPixels = IntArray(total)
+                for (i in 0 until total) {
+                    val srcA = Color.alpha(pixels[i])
+                    if (srcA < 10) continue
+                    val conf = aiMask.confidence[i]
+                    if (conf >= cutoffLow) {
+                        val t = ((conf - cutoffLow) / span).coerceIn(0f, 1f)
+                        val smoothT = t * t * (3f - 2f * t)
+                        val outA = (srcA * smoothT).toInt().coerceIn(0, 255)
+                        if (outA >= 12) {
+                            fgKeep[i] = true
+                            val c = pixels[i]
+                            outPixels[i] = Color.argb(outA, Color.red(c), Color.green(c), Color.blue(c))
+                        }
+                    }
+                }
+
+                // Optional stray island removal (cleans small background noise clusters < 0.6% area)
+                if (removeExtraneousObjects) {
+                    val visited = BooleanArray(total)
+                    val stack = IntArray(total)
+                    val minComp = max(36, (total * 0.004f).toInt())
+                    var bestSize = 0
+                    val components = ArrayList<IntArray>(8)
+                    for (i in 0 until total) {
+                        if (!fgKeep[i] || visited[i]) continue
+                        var top = 0
+                        visited[i] = true
+                        stack[top++] = i
+                        val list = ArrayList<Int>(256)
+                        while (top > 0) {
+                            val cur = stack[--top]
+                            list.add(cur)
+                            val cx = cur % w
+                            val cy = cur / w
+                            if (cx > 0) {
+                                val ni = cur - 1
+                                if (fgKeep[ni] && !visited[ni]) { visited[ni] = true; stack[top++] = ni }
+                            }
+                            if (cx < w - 1) {
+                                val ni = cur + 1
+                                if (fgKeep[ni] && !visited[ni]) { visited[ni] = true; stack[top++] = ni }
+                            }
+                            if (cy > 0) {
+                                val ni = cur - w
+                                if (fgKeep[ni] && !visited[ni]) { visited[ni] = true; stack[top++] = ni }
+                            }
+                            if (cy < h - 1) {
+                                val ni = cur + w
+                                if (fgKeep[ni] && !visited[ni]) { visited[ni] = true; stack[top++] = ni }
+                            }
+                        }
+                        if (list.size > bestSize) bestSize = list.size
+                        components.add(list.toIntArray())
+                    }
+                    val keepFloor = max(minComp, (bestSize * 0.08f).toInt())
+                    for (comp in components) {
+                        if (comp.size < keepFloor) {
+                            for (idx in comp) outPixels[idx] = Color.TRANSPARENT
+                        }
+                    }
+                }
+
+                val aiBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                    setHasAlpha(true)
+                    setPixels(outPixels, 0, w, 0, 0, w, h)
+                }
+                return smoothAndFeatherEdges(aiBitmap, featherRadiusPx = 1, dehaloStrength = 0.55f).also {
+                    if (it !== aiBitmap) aiBitmap.recycle()
+                }
+            }
+        }
 
         // 1. Dominant-Corner & Perimeter Background Clustering (prevents border-touching hair/legs from poisoning BG)
         data class MutableCluster(var r: Float, var g: Float, var b: Float, var count: Int, var cornerHits: Int)
@@ -827,7 +915,8 @@ object NativeAssetSegmenter {
         normX: Float,
         normY: Float,
         tolerance: Int = 35,
-        keepOnlyRegion: Boolean = false
+        keepOnlyRegion: Boolean = false,
+        useLocalAi: Boolean = true
     ): Bitmap {
         val w = workingBitmap.width
         val h = workingBitmap.height
@@ -841,6 +930,64 @@ object NativeAssetSegmenter {
 
         val sx = (normX * w).toInt().coerceIn(0, w - 1)
         val sy = (normY * h).toInt().coerceIn(0, h - 1)
+
+        if (useLocalAi && LocalNeuralSegmenter.isReady()) {
+            val magic = LocalNeuralSegmenter.segmentInteractiveAt(alignedRaw, normX, normY)
+            if (magic != null && magic.size == total) {
+                val tolNorm = ((tolerance - 6) / 74f).coerceIn(0f, 1f)
+                val cutoff = (0.56f - tolNorm * 0.28f).coerceIn(0.24f, 0.62f)
+                var hitCount = 0
+                for (i in 0 until total) {
+                    if (magic[i] >= cutoff) hitCount++
+                }
+                val cov = hitCount.toFloat() / max(1, total)
+                val validAiRegion = if (keepOnlyRegion) cov in 0.006f..0.94f else cov in 0.004f..0.72f
+                if (validAiRegion) {
+                    val outPx = IntArray(total)
+                    val softLow = (cutoff - 0.14f).coerceAtLeast(0.05f)
+                    val span = max(0.05f, cutoff + 0.10f - softLow)
+                    var changed = false
+                    for (i in 0 until total) {
+                        val c = magic[i]
+                        val weight = when {
+                            c <= softLow -> 0f
+                            c >= cutoff + 0.10f -> 1f
+                            else -> {
+                                val u = ((c - softLow) / span).coerceIn(0f, 1f)
+                                u * u * (3f - 2f * u)
+                            }
+                        }
+                        if (keepOnlyRegion) {
+                            if (weight > 0.04f) {
+                                val rc = rawPx[i]
+                                val a = (Color.alpha(rc) * weight).toInt().coerceIn(0, 255)
+                                if (a >= 10) {
+                                    outPx[i] = Color.argb(a, Color.red(rc), Color.green(rc), Color.blue(rc))
+                                    changed = true
+                                }
+                            }
+                        } else {
+                            val wc = workPx[i]
+                            val curA = Color.alpha(wc)
+                            val nextA = (curA * (1f - weight)).toInt().coerceIn(0, 255)
+                            if (nextA != curA) changed = true
+                            outPx[i] = if (nextA < 10) {
+                                Color.TRANSPARENT
+                            } else {
+                                Color.argb(nextA, Color.red(wc), Color.green(wc), Color.blue(wc))
+                            }
+                        }
+                    }
+                    if (changed) {
+                        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                            setHasAlpha(true)
+                            setPixels(outPx, 0, w, 0, 0, w, h)
+                        }
+                    }
+                }
+            }
+        }
+
         val seedColor = rawPx[sy * w + sx]
         if (!keepOnlyRegion && Color.alpha(workPx[sy * w + sx]) < 15) return workingBitmap
 

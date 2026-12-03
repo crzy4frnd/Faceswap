@@ -10,7 +10,9 @@ import com.facemorph.studio.model.SegmentedTargetLayers
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.cos
@@ -110,6 +112,33 @@ object MlKitLayerSegmentationEngine {
         return top + (bot - top) * fy
     }
 
+    private fun sampleBilinearArray(
+        arr: FloatArray?,
+        mw: Int,
+        mh: Int,
+        imgX: Int,
+        imgY: Int,
+        imgW: Int,
+        imgH: Int
+    ): Float {
+        if (arr == null || mw <= 1 || mh <= 1) return 0f
+        val mx = (imgX.toFloat() / max(1, imgW - 1)) * (mw - 1)
+        val my = (imgY.toFloat() / max(1, imgH - 1)) * (mh - 1)
+        val x0 = mx.toInt().coerceIn(0, mw - 1)
+        val y0 = my.toInt().coerceIn(0, mh - 1)
+        val x1 = (x0 + 1).coerceAtMost(mw - 1)
+        val y1 = (y0 + 1).coerceAtMost(mh - 1)
+        val fx = mx - x0
+        val fy = my - y0
+        val v00 = arr[y0 * mw + x0]
+        val v10 = arr[y0 * mw + x1]
+        val v01 = arr[y1 * mw + x0]
+        val v11 = arr[y1 * mw + x1]
+        val top = v00 + (v10 - v00) * fx
+        val bot = v01 + (v11 - v01) * fx
+        return (top + (bot - top) * fy).coerceIn(0f, 1f)
+    }
+
     private fun categoryKind(cat: Int): Pair<CutoutLayerKind, Int> = when (cat) {
         CAT_FOREHEAD -> CutoutLayerKind.FOREHEAD to 10
         CAT_HAIR -> CutoutLayerKind.HAIR to 20
@@ -141,6 +170,13 @@ object MlKitLayerSegmentationEngine {
 
         val rawMask = if (preserveTargetLayers && faces.isNotEmpty()) {
             runSelfieSegmentation(targetBitmap)
+        } else {
+            null
+        }
+        val aiFaceMasks = if (preserveTargetLayers && faces.isNotEmpty() && LocalNeuralSegmenter.isReady() && (autoMaskHair || autoMaskAccessories)) {
+            withContext(Dispatchers.Default) {
+                LocalNeuralSegmenter.segmentFaceProtection(targetBitmap)
+            }
         } else {
             null
         }
@@ -378,12 +414,22 @@ object MlKitLayerSegmentationEngine {
                     var reveal = 0f
                     var cat = CAT_NONE
 
-                    // PRIORITY 1: Forehead jewelry (maang tikka, bindi, matha patti, pearls, gold chains, crown/veil, glasses bridge)
+                    val aiAccConf = if (aiFaceMasks != null) {
+                        sampleBilinearArray(aiFaceMasks.accessories, aiFaceMasks.width, aiFaceMasks.height, rx0 + lx, ry0 + ly, w, h)
+                    } else 0f
+                    val aiHairConf = if (aiFaceMasks != null) {
+                        sampleBilinearArray(aiFaceMasks.hair, aiFaceMasks.width, aiFaceMasks.height, rx0 + lx, ry0 + ly, w, h)
+                    } else 0f
+
+                    // PRIORITY 1: Forehead jewelry (maang tikka, bindi, matha patti, pearls, gold chains, crown/veil, glasses) + AI accessory class
                     if (autoMaskAccessories && !inEyeSocket && rVal <= 1.16f) {
                         val inUpperForeZone = rotY < (archedCutRotY + eyeDist * 0.26f) && uAbs < 0.94f
                         val inGlabellaOrnament = rotY < (eyeDist * 0.12f) && uAbs < 0.23f
                         val inTempleOrRim = rVal > 0.76f && rotY < eyeDist * 0.36f
-                        if (inUpperForeZone || inGlabellaOrnament || inTempleOrRim) {
+                        if (aiAccConf > 0.48f && !inNoseMouthCore) {
+                            reveal = ((aiAccConf - 0.32f) / 0.45f).coerceIn(0.70f, 1f)
+                            cat = CAT_ACCESSORY
+                        } else if (inUpperForeZone || inGlabellaOrnament || inTempleOrRim) {
                             val isBrightJewel = tLum > brightJewelCutoff && (tGrad > 6f || sat < 0.26f || colorDist > 32f)
                             val isGoldMetal = r > skinR * 0.78f && (r - b) > 22f && colorDist > 26f &&
                                 ((sat > 0.30f && (r - b) > 32f) || tGrad > 8.5f)
@@ -409,14 +455,15 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 2: Hair (dark, brown, auburn, blonde, silver, bangs, crown & side locks)
+                    // PRIORITY 2: Hair (neural multiclass hair + color/crown/bangs locks)
                     if (cat == CAT_NONE && autoMaskHair && !inEyeSocket && !inNoseMouthCore) {
                         val inHairZone = rotY < (archedCutRotY + eyeDist * 0.14f) || uAbs > 0.70f || rVal > 0.78f
-                        val passHairPerson = pConf > 0.06f || rVal <= 1.00f
+                        val passHairPerson = pConf > 0.06f || rVal <= 1.00f || aiHairConf > 0.42f
                         if (inHairZone && passHairPerson) {
                             val hairDist = if (hasHairSample) {
                                 abs(r - hairRefR) + abs(g - hairRefG) + abs(b - hairRefB)
                             } else 999f
+                            val isAiHair = aiHairConf > 0.44f && (rotY < archedCutRotY + eyeDist * 0.18f || uAbs > 0.68f || rVal > 0.76f)
                             val isDarkHair = tLum < darkHairCutoff
                             val matchesTargetHair = hasHairSample &&
                                 hairDist < 84f &&
@@ -428,8 +475,9 @@ object MlKitLayerSegmentationEngine {
                                 sat < 0.62f &&
                                 (tLum < skinLum - 14f || tGrad > 7f || rVal > 0.86f)
 
-                            if (isDarkHair || matchesTargetHair || isColoredOrLitHair) {
+                            if (isAiHair || isDarkHair || matchesTargetHair || isColoredOrLitHair) {
                                 val ha = when {
+                                    isAiHair -> ((aiHairConf - 0.25f) / 0.50f).coerceIn(0.72f, 1f)
                                     isDarkHair -> ((darkHairCutoff + 8f - tLum) / 32f).coerceIn(0.70f, 1f)
                                     matchesTargetHair -> ((86f - hairDist) / 44f).coerceIn(0.68f, 1f)
                                     else -> (colorDist / 72f).coerceIn(0.62f, 0.98f)

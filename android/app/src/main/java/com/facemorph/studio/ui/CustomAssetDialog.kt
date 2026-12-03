@@ -82,6 +82,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -95,6 +96,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -123,6 +125,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.facemorph.studio.engine.LocalNeuralSegmenter
 import com.facemorph.studio.engine.NativeAssetSegmenter
 import com.facemorph.studio.engine.NativeStorageHelper
 import com.facemorph.studio.model.BodyAnchorPoint
@@ -133,7 +136,10 @@ import com.facemorph.studio.model.WardrobeCategory
 import com.facemorph.studio.model.WardrobeSubCategory
 import com.facemorph.studio.model.defaultSubCategoryFor
 import com.facemorph.studio.viewmodel.StudioViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -164,6 +170,11 @@ fun CustomAssetDialog(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val toolbarPrefs = viewModel.cutoutToolbarPrefs
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        LocalNeuralSegmenter.init(context)
+    }
 
     // Step 1 = Full-Screen Cutout Canvas; Step 2 = Asset Name / Category / Custom Sub-Category / Save
     var studioStep by remember { mutableIntStateOf(1) }
@@ -179,6 +190,9 @@ fun CustomAssetDialog(
     var tolerance by remember { mutableIntStateOf(toolbarPrefs.defaultTolerance) }
     var removeStrayObjects by remember { mutableStateOf(true) }
     var preserveDetails by remember { mutableStateOf(false) }
+    var useLocalAi by remember { mutableStateOf(true) }
+    var clothesOnlyAi by remember { mutableStateOf(false) }
+    var isAiProcessing by remember { mutableStateOf(false) }
     var autoKeepOnlyRegion by remember { mutableStateOf(false) }
     var colorSoftnessPct by remember { mutableFloatStateOf(30f) }
     var colorRestoreMode by remember { mutableStateOf(false) }
@@ -242,14 +256,8 @@ fun CustomAssetDialog(
 
     fun loadNewSourceBitmap(loaded: Bitmap) {
         val aligned = NativeAssetSegmenter.prepareAlignedBitmap(loaded, maxSide = 760)
-        val initialCut = NativeAssetSegmenter.extractTransparentAssetUncropped(
-            alignedSource = aligned,
-            tolerance = tolerance,
-            removeExtraneousObjects = removeStrayObjects,
-            preserveInnerDetails = preserveDetails
-        )
         alignedRawBitmap = aligned
-        workingBitmap = initialCut
+        workingBitmap = aligned.copy(Bitmap.Config.ARGB_8888, false)
         activeDraftBitmap = null
         undoStack = emptyList()
         redoStack = emptyList()
@@ -257,6 +265,25 @@ fun CustomAssetDialog(
         pan = Offset.Zero
         settingsOpenForTool = null
         strokeRevision++
+        isAiProcessing = true
+        coroutineScope.launch {
+            val initialCut = withContext(Dispatchers.Default) {
+                NativeAssetSegmenter.extractTransparentAssetUncropped(
+                    alignedSource = aligned,
+                    tolerance = tolerance,
+                    removeExtraneousObjects = removeStrayObjects,
+                    preserveInnerDetails = preserveDetails,
+                    useLocalAi = useLocalAi,
+                    clothesOnlyAi = clothesOnlyAi
+                )
+            }
+            if (alignedRawBitmap === aligned) {
+                workingBitmap = initialCut
+                strokeRevision++
+                multiTapHudLabel = if (useLocalAi) "Local AI Cutout Ready" else "Auto Cutout Ready"
+            }
+            isAiProcessing = false
+        }
     }
 
     fun pushUndoSnapshot(nextBitmap: Bitmap) {
@@ -308,7 +335,9 @@ fun CustomAssetDialog(
             alignedSource = raw,
             tolerance = targetTol,
             removeExtraneousObjects = removeStrayObjects,
-            preserveInnerDetails = preserveDetails
+            preserveInnerDetails = preserveDetails,
+            useLocalAi = useLocalAi,
+            clothesOnlyAi = clothesOnlyAi
         )
         strokeRevision++
     }
@@ -319,18 +348,32 @@ fun CustomAssetDialog(
         pushUndoSnapshot(draft)
     }
 
-    fun rerunAutoCutout() {
+    fun rerunAutoCutout(forceClothesOnly: Boolean = clothesOnlyAi, forceLocalAi: Boolean = useLocalAi) {
         val raw = alignedRawBitmap ?: return
         activeDraftBitmap = null
-        val next = NativeAssetSegmenter.extractTransparentAssetUncropped(
-            alignedSource = raw,
-            tolerance = tolerance,
-            removeExtraneousObjects = removeStrayObjects,
-            preserveInnerDetails = preserveDetails
-        )
-        pushUndoSnapshot(next)
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        multiTapHudLabel = "Auto Cutout (Cutoff $tolerance)"
+        isAiProcessing = true
+        coroutineScope.launch {
+            val next = withContext(Dispatchers.Default) {
+                NativeAssetSegmenter.extractTransparentAssetUncropped(
+                    alignedSource = raw,
+                    tolerance = tolerance,
+                    removeExtraneousObjects = removeStrayObjects,
+                    preserveInnerDetails = preserveDetails,
+                    useLocalAi = forceLocalAi,
+                    clothesOnlyAi = forceClothesOnly
+                )
+            }
+            if (alignedRawBitmap === raw) {
+                pushUndoSnapshot(next)
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                multiTapHudLabel = if (forceLocalAi) {
+                    if (forceClothesOnly) "AI Outfit Cutout" else "Local AI Cutout"
+                } else {
+                    "Classic Cutout (Cutoff $tolerance)"
+                }
+            }
+            isAiProcessing = false
+        }
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
@@ -814,6 +857,7 @@ fun CustomAssetDialog(
                 val latestColorSoftness by rememberUpdatedState(colorSoftnessPct)
                 val latestColorRestore by rememberUpdatedState(colorRestoreMode)
                 val latestAutoKeepOnly by rememberUpdatedState(autoKeepOnlyRegion)
+                val latestUseLocalAi by rememberUpdatedState(useLocalAi)
                 val latestZoom by rememberUpdatedState(zoom)
                 val latestPan by rememberUpdatedState(pan)
 
@@ -1120,22 +1164,32 @@ fun CustomAssetDialog(
                                                                     val pt = screenToImg(lastAimPos, size, work)
                                                                     val nx = (pt.x / work.width.toFloat()).coerceIn(0f, 1f)
                                                                     val ny = (pt.y / work.height.toFloat()).coerceIn(0f, 1f)
-                                                                    val updated = NativeAssetSegmenter.autoSelectRegionAt(
-                                                                        workingBitmap = work,
-                                                                        alignedRaw = raw,
-                                                                        normX = nx,
-                                                                        normY = ny,
-                                                                        tolerance = latestTolerance,
-                                                                        keepOnlyRegion = latestAutoKeepOnly
-                                                                    )
-                                                                    if (updated !== work) {
-                                                                        pushUndoSnapshot(updated)
-                                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                        multiTapHudLabel = if (latestAutoKeepOnly) {
-                                                                            "Auto Isolated Subject"
-                                                                        } else {
-                                                                            "Auto Area Removed"
+                                                                    val aiEnabled = latestUseLocalAi
+                                                                    val keepOnly = latestAutoKeepOnly
+                                                                    val tolSnapshot = latestTolerance
+                                                                    isAiProcessing = true
+                                                                    coroutineScope.launch {
+                                                                        val updated = withContext(Dispatchers.Default) {
+                                                                            NativeAssetSegmenter.autoSelectRegionAt(
+                                                                                workingBitmap = work,
+                                                                                alignedRaw = raw,
+                                                                                normX = nx,
+                                                                                normY = ny,
+                                                                                tolerance = tolSnapshot,
+                                                                                keepOnlyRegion = keepOnly,
+                                                                                useLocalAi = aiEnabled
+                                                                            )
                                                                         }
+                                                                        if (updated !== work) {
+                                                                            pushUndoSnapshot(updated)
+                                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                            multiTapHudLabel = if (keepOnly) {
+                                                                                if (aiEnabled) "AI Isolated Subject" else "Auto Isolated Region"
+                                                                            } else {
+                                                                                if (aiEnabled) "AI Region Removed" else "Auto Area Removed"
+                                                                            }
+                                                                        }
+                                                                        isAiProcessing = false
                                                                     }
                                                                 }
 
@@ -1496,13 +1550,21 @@ fun CustomAssetDialog(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(Icons.Default.Tune, contentDescription = null, tint = Color(0xFF818CF8), modifier = Modifier.size(14.dp))
+                                if (isAiProcessing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = Color(0xFF22D3EE)
+                                    )
+                                }
                                 Text(
-                                    text = when (activeTool) {
-                                        CutoutToolId.RESTORE, CutoutToolId.ERASE -> "${activeTool.defaultLabel} · ${brushSizePx.roundToInt()}px"
-                                        CutoutToolId.MAGIC -> "Magic · Tol $tolerance"
-                                        CutoutToolId.COLOR -> if (colorRestoreMode) "Restore Color · Tol $tolerance" else "Remove Color · Tol $tolerance"
-                                        CutoutToolId.AUTO -> "Auto · Cut $tolerance"
-                                        CutoutToolId.PAN -> "Zoom ${(zoom * 100).toInt()}%"
+                                    text = when {
+                                        isAiProcessing -> "Local AI…"
+                                        activeTool == CutoutToolId.RESTORE || activeTool == CutoutToolId.ERASE -> "${activeTool.defaultLabel} · ${brushSizePx.roundToInt()}px"
+                                        activeTool == CutoutToolId.MAGIC -> "Magic · Tol $tolerance"
+                                        activeTool == CutoutToolId.COLOR -> if (colorRestoreMode) "Restore Color · Tol $tolerance" else "Remove Color · Tol $tolerance"
+                                        activeTool == CutoutToolId.AUTO -> "${if (useLocalAi) "AI " else ""}Auto · Cut $tolerance"
+                                        else -> "Zoom ${(zoom * 100).toInt()}%"
                                     },
                                     color = Color(0xFFE2E8F0),
                                     fontSize = 11.sp,
@@ -1877,6 +1939,26 @@ fun CustomAssetDialog(
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             modifier = Modifier.horizontalScroll(rememberScrollState())
                                         ) {
+                                            ActionPill(
+                                                if (useLocalAi) "Local AI: ON" else "Local AI: OFF",
+                                                if (useLocalAi) Color(0xFF059669) else Color(0xFF334155),
+                                                Icons.Default.AutoAwesome
+                                            ) {
+                                                val nextAi = !useLocalAi
+                                                useLocalAi = nextAi
+                                                rerunAutoCutout(forceLocalAi = nextAi)
+                                            }
+                                            if (useLocalAi) {
+                                                ActionPill(
+                                                    if (clothesOnlyAi) "AI: Outfit Only" else "AI: Full Subject",
+                                                    if (clothesOnlyAi) Color(0xFFD97706) else Color(0xFF0E7490),
+                                                    Icons.Default.Layers
+                                                ) {
+                                                    val nextCloth = !clothesOnlyAi
+                                                    clothesOnlyAi = nextCloth
+                                                    rerunAutoCutout(forceClothesOnly = nextCloth)
+                                                }
+                                            }
                                             ActionPill("Apply Auto BG", Color(0xFF4F46E5), Icons.Default.AutoAwesome) {
                                                 rerunAutoCutout()
                                             }
@@ -1927,7 +2009,7 @@ fun CustomAssetDialog(
                                             }
                                         }
                                         Text(
-                                            "Slide BG Cutoff for live preview, or tap anywhere on photo to ${if (autoKeepOnlyRegion) "isolate subject" else "auto-cut region"}.",
+                                            "Offline MagicTouch & Selfie AI active. Slide BG Cutoff or tap any object to ${if (autoKeepOnlyRegion) "isolate it" else "auto-erase it"}.",
                                             color = Color(0xFF94A3B8),
                                             fontSize = 10.sp
                                         )

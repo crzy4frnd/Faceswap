@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.facemorph.studio.engine.LocalNeuralSegmenter
 import com.facemorph.studio.model.StudioTab
 import com.facemorph.studio.ui.AndroidMaterialColorScheme
 import com.facemorph.studio.ui.BodyPhysicsScreen
@@ -88,6 +89,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LocalNeuralSegmenter.init(applicationContext)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -97,6 +99,13 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = AndroidMaterialColorScheme) {
                 FaceMorphNativeApp()
             }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            LocalNeuralSegmenter.releaseMemory()
         }
     }
 }
