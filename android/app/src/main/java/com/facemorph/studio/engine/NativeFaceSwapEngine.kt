@@ -1358,11 +1358,11 @@ object NativeFaceSwapEngine {
                 this.alpha = alpha
             }
 
-            // Paint smooth cheek-toned cavity bed ONLY for faces that actually have an active donor swap
+            // Subtle inner T-zone cavity bed behind swapped features (leaves cheek/jaw feather zones untouched)
             if (faceAdj.preserveTargetLayers && alpha > 75) {
                 val (sr, sg, sb) = targetSkinRgb ?: autoCheekRgb
                 val cavityColor = Color.argb(
-                    (alpha * 0.92f).toInt().coerceIn(0, 255),
+                    (alpha * 0.58f).toInt().coerceIn(0, 255),
                     sr.toInt().coerceIn(0, 255),
                     sg.toInt().coerceIn(0, 255),
                     sb.toInt().coerceIn(0, 255)
@@ -1374,15 +1374,15 @@ object NativeFaceSwapEngine {
                     sb.toInt().coerceIn(0, 255)
                 )
                 val cavX = targetEyeMidX * 0.56f + lm.lips.x * 0.44f
-                val cavY = targetEyeMidY * 0.44f + lm.lips.y * 0.56f
-                val cavRx = max(10f, eyeDist * 0.78f * faceAdj.scale)
-                val cavRy = max(12f, abs(lm.lips.y - targetEyeMidY) * 0.68f * faceAdj.scale)
+                val cavY = targetEyeMidY * 0.48f + lm.lips.y * 0.52f
+                val cavRx = max(8f, eyeDist * 0.56f * faceAdj.scale)
+                val cavRy = max(10f, abs(lm.lips.y - targetEyeMidY) * 0.48f * faceAdj.scale)
                 val cavShader = RadialGradient(
                     0f,
                     0f,
                     1f,
                     intArrayOf(cavityColor, cavityColor, cavityTrans),
-                    floatArrayOf(0f, 0.56f, 1f),
+                    floatArrayOf(0f, 0.45f, 1f),
                     Shader.TileMode.CLAMP
                 )
                 val cavPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

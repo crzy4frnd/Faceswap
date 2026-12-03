@@ -6,6 +6,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -27,7 +28,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -35,9 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddAPhoto
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Brush
@@ -93,6 +91,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -117,6 +116,7 @@ import java.io.File
 import kotlinx.coroutines.delay
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 @Composable
 fun FaceStudioScreen(viewModel: StudioViewModel) {
@@ -135,6 +135,14 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
 
     var activeDeckTab by remember { mutableIntStateOf(0) } // 0=Faces, 1=Blend, 2=Cutout, 3=Light, 4=Align
     var isDeckExpanded by remember { mutableStateOf(false) }
+    var isSliderInteracting by remember { mutableStateOf(false) }
+    var liveDragLabel by remember { mutableStateOf<String?>(null) }
+    var activeBlendChip by remember { mutableStateOf("Feather") }
+    var activeCutoutChip by remember { mutableStateOf("Layers") }
+    var activeLightChip by remember { mutableStateOf("Intensity") }
+    var activeAlignChip by remember { mutableStateOf("Scale") }
+    var cutoutBrushSliderKind by remember { mutableStateOf("Size") }
+    var foreheadSliderKind by remember { mutableStateOf("Cut") }
     var showToolsMenu by remember { mutableStateOf(false) }
     var showSwapProfileMenu by remember { mutableStateOf(false) }
     var dismissedFlipHintKey by remember { mutableStateOf<String?>(null) }
@@ -168,6 +176,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
     val latestShowMesh by rememberUpdatedState(adj.showGeometricMesh)
     val latestFaces by rememberUpdatedState(faces)
     val latestSelectedFaceId by rememberUpdatedState(viewModel.selectedFaceId)
+    val latestIsDeckExpanded by rememberUpdatedState(isDeckExpanded)
 
     var pendingTargetCameraFile by remember { mutableStateOf<File?>(null) }
     var pendingFaceCameraFile by remember { mutableStateOf<File?>(null) }
@@ -178,6 +187,12 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
         if (targetBmp != null && viewModel.faceProfiles.isEmpty()) {
             activeDeckTab = 0
             isDeckExpanded = true
+        }
+    }
+    LaunchedEffect(isDeckExpanded, activeDeckTab) {
+        if (!isDeckExpanded) {
+            isSliderInteracting = false
+            liveDragLabel = null
         }
     }
     LaunchedEffect(highlightFaceNonce) {
@@ -434,6 +449,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                 } else {
                                                     lastCanvasTapTimeMs = downTime
                                                     lastCanvasTapPos = downPos
+                                                    var switchedMultiFace = false
                                                     if (latestFaces.size > 1) {
                                                         val imgPt = screenToImagePos(downPos, size.width.toFloat(), size.height.toFloat())
                                                         if (imgPt != null) {
@@ -449,13 +465,17 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                                     val fcy = (f.boxTop + f.boxBottom) * 0.5f
                                                                     hypot((imgPt.x - fcx).toDouble(), (imgPt.y - fcy).toDouble())
                                                                 }
-                                                            if (hit != null) {
+                                                            if (hit != null && (hit.id != latestSelectedFaceId || !latestIsDeckExpanded)) {
                                                                 viewModel.selectTargetFace(hit.id)
                                                                 highlightFaceId = hit.id
                                                                 highlightFaceNonce++
                                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                if (hit.id != latestSelectedFaceId) switchedMultiFace = true
                                                             }
                                                         }
+                                                    }
+                                                    if (!switchedMultiFace && latestIsDeckExpanded && !latestShowMesh) {
+                                                        isDeckExpanded = false
                                                     }
                                                 }
                                             }
@@ -1224,13 +1244,18 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                 }
             }
 
-            // Right-Edge Quick-Action Rail (Only visible when photo loaded & not fullscreen)
+            // Right-Edge Quick-Action Rail (fades cleanly while dragging sliders so photo stays clear)
             val canvasFace = viewModel.getSelectedOrPrimaryFace()
+            val railFadeAlpha by animateFloatAsState(
+                targetValue = if (isSliderInteracting) 0.12f else 1f,
+                label = "rightRailAlpha"
+            )
             if (renderedBitmap != null && !isFullScreen) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 12.dp),
+                        .padding(end = 12.dp, bottom = 12.dp)
+                        .graphicsLayer { alpha = railFadeAlpha },
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -1463,346 +1488,282 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
             }
         }
 
-        // Native Android Material 3 Expandable Bottom Sheet + 5-Tool Rail
-        AnimatedVisibility(
+        // Compact Non-Blocking Bottom Tool Bar (1-row sub-tool chips + 1 active control + live drag peek)
+        androidx.compose.animation.AnimatedVisibility(
             visible = !isFullScreen,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically()
         ) {
+            val chromeAlpha by animateFloatAsState(
+                targetValue = if (isSliderInteracting) 0.04f else 1f,
+                label = "deckChromeAlpha"
+            )
+            val bottomRailAlpha by animateFloatAsState(
+                targetValue = if (isSliderInteracting) 0.14f else 1f,
+                label = "bottomRailAlpha"
+            )
+            val deckBgAlpha by animateFloatAsState(
+                targetValue = if (isSliderInteracting) 0.10f else 0.92f,
+                label = "deckBgAlpha"
+            )
+
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .animateContentSize(),
-                color = StudioColors.SurfaceContainerLow,
-                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-                tonalElevation = 4.dp
+                color = StudioColors.SurfaceContainerLow.copy(alpha = deckBgAlpha),
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                tonalElevation = if (isSliderInteracting) 0.dp else 4.dp
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     if (isDeckExpanded) {
-                        StudioSheetDragHandle(
-                            modifier = Modifier.clickable { isDeckExpanded = false }
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val title = when (activeDeckTab) {
-                                0 -> "Faces & Profiles"
-                                1 -> "Skin & Color Blend"
-                                2 -> "Precision Cutout & Layers"
-                                3 -> "3D Studio Lighting"
-                                else -> "Align & Expression"
-                            }
-                            Text(
-                                text = title,
-                                color = StudioColors.TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            IconButton(
-                                onClick = { isDeckExpanded = false },
-                                modifier = Modifier.size(32.dp)
+                        if (isSliderInteracting && !liveDragLabel.isNullOrBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp, bottom = 2.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    Icons.Default.ExpandMore,
-                                    contentDescription = "Collapse Panel",
-                                    tint = StudioColors.TextSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = StudioColors.FloatingGlass,
+                                    shadowElevation = 4.dp
+                                ) {
+                                    Text(
+                                        text = liveDragLabel ?: "",
+                                        color = StudioColors.TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                                    )
+                                }
                             }
                         }
 
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 250.dp)
-                                .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             when (activeDeckTab) {
                                 0 -> {
-                                    // Top Quick Add Buttons
+                                    // Tab 0: Compact Faces & Multi-Angle Strip
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .graphicsLayer { alpha = chromeAlpha },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        StudioTonalActionButton(
-                                            label = "Gallery",
-                                            icon = Icons.Default.PhotoLibrary,
-                                            onClick = {
-                                                viewModel.pendingAngleTargetProfileId = null
-                                                faceGalleryPicker.launch("image/*")
-                                            },
-                                            containerColor = StudioColors.PrimaryContainer,
-                                            contentColor = StudioColors.OnPrimaryContainer,
-                                            iconTint = StudioColors.Primary,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        StudioTonalActionButton(
-                                            label = "Camera",
-                                            icon = Icons.Default.CameraAlt,
-                                            onClick = {
-                                                viewModel.pendingAngleTargetProfileId = null
-                                                launchFaceCamera()
-                                            },
-                                            containerColor = StudioColors.SecondaryContainer,
-                                            contentColor = StudioColors.OnSecondaryContainer,
-                                            iconTint = StudioColors.Secondary,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        StudioTonalActionButton(
-                                            label = "Vault (${viewModel.faceProfiles.size})",
-                                            icon = Icons.Default.Face,
-                                            onClick = { viewModel.showFaceProfileManager = true },
-                                            containerColor = StudioColors.SurfaceContainerHigh,
-                                            contentColor = StudioColors.TextPrimary,
-                                            iconTint = StudioColors.Primary,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-
-                                    if (viewModel.faceProfiles.isEmpty()) {
-                                        StudioSectionCard {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                            ) {
-                                                Text(
-                                                    "No saved face profiles yet. Pick a face from Gallery/Camera or save a face from this photo.",
-                                                    color = StudioColors.TextSecondary,
-                                                    fontSize = 12.sp,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                if (targetBmp != null && faces.isNotEmpty()) {
-                                                    StudioTonalActionButton(
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            StudioFilterChip(
+                                                label = "+ Gallery",
+                                                selected = false,
+                                                icon = Icons.Default.PhotoLibrary,
+                                                onClick = {
+                                                    viewModel.pendingAngleTargetProfileId = null
+                                                    faceGalleryPicker.launch("image/*")
+                                                }
+                                            )
+                                            StudioFilterChip(
+                                                label = "+ Cam",
+                                                selected = false,
+                                                icon = Icons.Default.CameraAlt,
+                                                onClick = {
+                                                    viewModel.pendingAngleTargetProfileId = null
+                                                    launchFaceCamera()
+                                                }
+                                            )
+                                            StudioFilterChip(
+                                                label = "Vault (${viewModel.faceProfiles.size})",
+                                                selected = false,
+                                                icon = Icons.Default.Face,
+                                                onClick = { viewModel.showFaceProfileManager = true }
+                                            )
+                                            val activeProf = viewModel.faceProfiles.find { it.id == viewModel.activeProfileId }
+                                                ?: viewModel.faceProfiles.firstOrNull()
+                                            if (targetBmp != null && faces.isNotEmpty()) {
+                                                var showSaveFaceMenu by remember { mutableStateOf(false) }
+                                                val selFaceId = viewModel.selectedFaceId ?: faces.first().id
+                                                Box {
+                                                    StudioFilterChip(
                                                         label = "Save Face",
-                                                        icon = Icons.Default.Face,
+                                                        selected = true,
+                                                        selectedContainerColor = StudioColors.SecondaryContainer,
+                                                        selectedContentColor = StudioColors.OnSecondaryContainer,
                                                         onClick = {
-                                                            val selId = viewModel.selectedFaceId ?: faces.first().id
-                                                            viewModel.saveTargetFaceToProfile(selId, null)
-                                                        },
-                                                        containerColor = StudioColors.TertiaryContainer,
-                                                        contentColor = StudioColors.OnTertiaryContainer,
-                                                        iconTint = StudioColors.Tertiary
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        StudioSectionCard {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = "Swap Profile · ${activeSwapProfile?.name ?: "Select"}",
-                                                    color = StudioColors.TextPrimary,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                if (viewModel.isScanningProfileMatch) {
-                                                    Text("Scanning...", color = StudioColors.Secondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                                } else if (activeSwapProfile != null && activeSwapProfile.angles.isNotEmpty() && activeTargetMatchPct in 96..100) {
-                                                    Text(
-                                                        "${activeTargetMatchPct}% Match",
-                                                        color = StudioColors.Tertiary,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(8.dp))
-                                                            .background(StudioColors.TertiaryContainer)
-                                                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                                                    )
-                                                }
-                                            }
-
-                                            // Cutout Face Profile Avatars
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                viewModel.faceProfiles.forEach { profile ->
-                                                    val isSelected = viewModel.activeProfileId == profile.id
-                                                    val primaryAngleId = profile.selectedAngleId ?: profile.angles.firstOrNull()?.id
-                                                    val cutoutBmp = primaryAngleId?.let { angleCutoutCache[it] ?: angleBitmapCache[it] }
-                                                        ?: profileCache[profile.id]
-                                                    Column(
-                                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                                        modifier = Modifier
-                                                            .width(64.dp)
-                                                            .clip(RoundedCornerShape(14.dp))
-                                                            .clickable { viewModel.scanAndSelectProfileForSwap(profile.id) }
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(58.dp)
-                                                                .clip(RoundedCornerShape(14.dp))
-                                                                .border(
-                                                                    width = if (isSelected) 2.2.dp else 1.dp,
-                                                                    color = if (isSelected) StudioColors.Primary else StudioColors.OutlineVariant,
-                                                                    shape = RoundedCornerShape(14.dp)
-                                                                )
-                                                                .background(if (isSelected) StudioColors.PrimaryContainer else StudioColors.SurfaceContainerHigh)
-                                                        ) {
-                                                            if (cutoutBmp != null) {
-                                                                Image(
-                                                                    bitmap = cutoutBmp.asImageBitmap(),
-                                                                    contentDescription = profile.name,
-                                                                    contentScale = ContentScale.Fit,
-                                                                    modifier = Modifier.fillMaxSize().padding(3.dp)
-                                                                )
-                                                            }
-                                                            Box(
-                                                                modifier = Modifier
-                                                                    .align(Alignment.TopEnd)
-                                                                    .padding(2.dp)
-                                                                    .size(18.dp)
-                                                                    .clip(CircleShape)
-                                                                    .background(StudioColors.FloatingGlass)
-                                                                    .clickable { viewModel.removeFaceProfile(profile.id) },
-                                                                contentAlignment = Alignment.Center
-                                                            ) {
-                                                                Icon(Icons.Default.Close, contentDescription = "Remove profile", tint = Color.White, modifier = Modifier.size(11.dp))
-                                                            }
-                                                            if (profile.angles.size > 1) {
-                                                                Text(
-                                                                    "${profile.angles.size}",
-                                                                    color = Color.White,
-                                                                    fontSize = 9.sp,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    modifier = Modifier
-                                                                        .align(Alignment.BottomEnd)
-                                                                        .padding(3.dp)
-                                                                        .clip(RoundedCornerShape(5.dp))
-                                                                        .background(StudioColors.FloatingGlass)
-                                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                                                                )
+                                                            if (activeProf == null) {
+                                                                viewModel.saveTargetFaceToProfile(selFaceId, null)
+                                                            } else {
+                                                                showSaveFaceMenu = true
                                                             }
                                                         }
-                                                        Spacer(Modifier.height(3.dp))
-                                                        Text(
-                                                            profile.name,
-                                                            color = if (isSelected) StudioColors.Primary else StudioColors.TextSecondary,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
+                                                    )
+                                                    if (activeProf != null) {
+                                                        DropdownMenu(
+                                                            expanded = showSaveFaceMenu,
+                                                            onDismissRequest = { showSaveFaceMenu = false },
+                                                            containerColor = StudioColors.SurfaceContainer
+                                                        ) {
+                                                            DropdownMenuItem(
+                                                                text = { Text("Add Angle -> ${activeProf.name}", color = StudioColors.TextPrimary) },
+                                                                onClick = {
+                                                                    showSaveFaceMenu = false
+                                                                    viewModel.saveTargetFaceToProfile(selFaceId, activeProf.id)
+                                                                }
+                                                            )
+                                                            DropdownMenuItem(
+                                                                text = { Text("Save as New Profile", color = StudioColors.TextPrimary) },
+                                                                onClick = {
+                                                                    showSaveFaceMenu = false
+                                                                    viewModel.saveTargetFaceToProfile(selFaceId, null)
+                                                                }
+                                                            )
+                                                        }
                                                     }
                                                 }
                                             }
+                                            if (activeProf != null && faces.isNotEmpty() && activeProf.angles.size > 1) {
+                                                StudioFilterChip(
+                                                    label = if (viewModel.isScanningProfileMatch) "Scanning..." else "Auto-Match",
+                                                    selected = true,
+                                                    icon = Icons.Default.AutoAwesome,
+                                                    selectedContainerColor = StudioColors.TertiaryContainer,
+                                                    selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                    onClick = { viewModel.autoMatchAllTargetFaces() }
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { isDeckExpanded = false },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ExpandMore,
+                                                contentDescription = "Collapse",
+                                                tint = StudioColors.TextSecondary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
 
-                                            // Multi-Angle Strip & +Angle / Save Face Actions
+                                    if (viewModel.faceProfiles.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                                .graphicsLayer { alpha = chromeAlpha },
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            viewModel.faceProfiles.forEach { profile ->
+                                                val isSelected = viewModel.activeProfileId == profile.id
+                                                val primaryAngleId = profile.selectedAngleId ?: profile.angles.firstOrNull()?.id
+                                                val cutoutBmp = primaryAngleId?.let { angleCutoutCache[it] ?: angleBitmapCache[it] }
+                                                    ?: profileCache[profile.id]
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    modifier = Modifier
+                                                        .width(50.dp)
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .clickable { viewModel.scanAndSelectProfileForSwap(profile.id) }
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(44.dp)
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .border(
+                                                                width = if (isSelected) 2.dp else 1.dp,
+                                                                color = if (isSelected) StudioColors.Primary else StudioColors.OutlineVariant,
+                                                                shape = RoundedCornerShape(12.dp)
+                                                            )
+                                                            .background(if (isSelected) StudioColors.PrimaryContainer else StudioColors.SurfaceContainerHigh)
+                                                    ) {
+                                                        if (cutoutBmp != null) {
+                                                            Image(
+                                                                bitmap = cutoutBmp.asImageBitmap(),
+                                                                contentDescription = profile.name,
+                                                                contentScale = ContentScale.Fit,
+                                                                modifier = Modifier.fillMaxSize().padding(2.dp)
+                                                            )
+                                                        }
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .padding(1.dp)
+                                                                .size(15.dp)
+                                                                .clip(CircleShape)
+                                                                .background(StudioColors.FloatingGlass)
+                                                                .clickable { viewModel.removeFaceProfile(profile.id) },
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Icon(Icons.Default.Close, contentDescription = "Remove profile", tint = Color.White, modifier = Modifier.size(9.dp))
+                                                        }
+                                                    }
+                                                    Text(
+                                                        profile.name,
+                                                        color = if (isSelected) StudioColors.Primary else StudioColors.TextSecondary,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+
                                             val activeProf = viewModel.faceProfiles.find { it.id == viewModel.activeProfileId }
                                                 ?: viewModel.faceProfiles.firstOrNull()
                                             if (activeProf != null) {
-                                                Row(
+                                                Box(
                                                     modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .horizontalScroll(rememberScrollState()),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    activeProf.angles.forEach { angle ->
-                                                        val isAngleSel = activeProf.selectedAngleId == angle.id
-                                                        val aBmp = angleCutoutCache[angle.id] ?: angleBitmapCache[angle.id]
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(44.dp)
-                                                                .clip(CircleShape)
-                                                                .background(StudioColors.SurfaceContainerHigh)
-                                                                .border(
-                                                                    width = if (isAngleSel) 2.2.dp else 1.dp,
-                                                                    color = if (isAngleSel) StudioColors.Secondary else StudioColors.OutlineVariant,
-                                                                    shape = CircleShape
-                                                                )
-                                                                .clickable { viewModel.selectProfileAngle(activeProf.id, angle.id) }
-                                                        ) {
-                                                            if (aBmp != null) {
-                                                                Image(
-                                                                    bitmap = aBmp.asImageBitmap(),
-                                                                    contentDescription = null,
-                                                                    contentScale = ContentScale.Fit,
-                                                                    modifier = Modifier.fillMaxSize().padding(3.dp)
-                                                                )
-                                                            }
+                                                        .width(1.dp)
+                                                        .height(34.dp)
+                                                        .background(StudioColors.OutlineVariant)
+                                                )
+                                                activeProf.angles.forEach { angle ->
+                                                    val isAngleSel = activeProf.selectedAngleId == angle.id
+                                                    val aBmp = angleCutoutCache[angle.id] ?: angleBitmapCache[angle.id]
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(38.dp)
+                                                            .clip(CircleShape)
+                                                            .background(StudioColors.SurfaceContainerHigh)
+                                                            .border(
+                                                                width = if (isAngleSel) 2.dp else 1.dp,
+                                                                color = if (isAngleSel) StudioColors.Secondary else StudioColors.OutlineVariant,
+                                                                shape = CircleShape
+                                                            )
+                                                            .clickable { viewModel.selectProfileAngle(activeProf.id, angle.id) }
+                                                    ) {
+                                                        if (aBmp != null) {
+                                                            Image(
+                                                                bitmap = aBmp.asImageBitmap(),
+                                                                contentDescription = null,
+                                                                contentScale = ContentScale.Fit,
+                                                                modifier = Modifier.fillMaxSize().padding(2.dp)
+                                                            )
                                                         }
                                                     }
-
-                                                    StudioFilterChip(
-                                                        label = "+ Angle",
-                                                        selected = false,
-                                                        icon = Icons.Default.AddPhotoAlternate,
-                                                        onClick = {
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(36.dp)
+                                                        .clip(CircleShape)
+                                                        .background(StudioColors.SurfaceContainerHigh)
+                                                        .clickable {
                                                             viewModel.pendingAngleTargetProfileId = activeProf.id
                                                             faceGalleryPicker.launch("image/*")
-                                                        }
-                                                    )
-                                                    StudioFilterChip(
-                                                        label = "+ Cam",
-                                                        selected = false,
-                                                        icon = Icons.Default.AddAPhoto,
-                                                        onClick = {
-                                                            viewModel.pendingAngleTargetProfileId = activeProf.id
-                                                            launchFaceCamera()
-                                                        }
-                                                    )
-                                                    if (targetBmp != null && faces.isNotEmpty()) {
-                                                        var showSaveFaceMenu by remember { mutableStateOf(false) }
-                                                        val selFaceId = viewModel.selectedFaceId ?: faces.first().id
-                                                        Box {
-                                                            StudioFilterChip(
-                                                                label = "Save Face",
-                                                                selected = true,
-                                                                icon = Icons.Default.Face,
-                                                                selectedContainerColor = StudioColors.SecondaryContainer,
-                                                                selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                                onClick = { showSaveFaceMenu = true }
-                                                            )
-                                                            DropdownMenu(
-                                                                expanded = showSaveFaceMenu,
-                                                                onDismissRequest = { showSaveFaceMenu = false },
-                                                                containerColor = StudioColors.SurfaceContainer
-                                                            ) {
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Add Angle -> ${activeProf.name}", color = StudioColors.TextPrimary) },
-                                                                    onClick = {
-                                                                        showSaveFaceMenu = false
-                                                                        viewModel.saveTargetFaceToProfile(selFaceId, activeProf.id)
-                                                                    }
-                                                                )
-                                                                DropdownMenuItem(
-                                                                    text = { Text("Save as New Profile", color = StudioColors.TextPrimary) },
-                                                                    onClick = {
-                                                                        showSaveFaceMenu = false
-                                                                        viewModel.saveTargetFaceToProfile(selFaceId, null)
-                                                                    }
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                    if (faces.isNotEmpty() && activeProf.angles.size > 1) {
-                                                        StudioFilterChip(
-                                                            label = "Match",
-                                                            selected = true,
-                                                            icon = Icons.Default.AutoAwesome,
-                                                            selectedContainerColor = StudioColors.TertiaryContainer,
-                                                            selectedContentColor = StudioColors.OnTertiaryContainer,
-                                                            onClick = { viewModel.autoMatchAllTargetFaces() }
-                                                        )
-                                                    }
+                                                        },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Add angle", tint = StudioColors.Primary, modifier = Modifier.size(17.dp))
                                                 }
                                             }
                                         }
@@ -1811,312 +1772,315 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                     if (faces.size > 1) {
                                         val selFace = faces.find { it.id == viewModel.selectedFaceId } ?: faces.first()
                                         val swappedCount = faces.count { it.enabled && it.assignedProfileId != null }
-                                        StudioSectionCard {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    "Group People ($swappedCount/${faces.size})",
-                                                    color = StudioColors.TextPrimary,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                                .graphicsLayer { alpha = chromeAlpha },
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            faces.forEachIndexed { idx, f ->
+                                                val isSel = viewModel.selectedFaceId == f.id
+                                                val isSwapped = f.enabled && f.assignedProfileId != null
+                                                val targetThumb = targetThumbCache[f.id]
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(38.dp)
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(StudioColors.SurfaceContainerHigh)
+                                                        .border(
+                                                            width = if (isSel) 2.dp else 1.dp,
+                                                            color = when {
+                                                                isSel -> StudioColors.Secondary
+                                                                isSwapped -> StudioColors.Tertiary
+                                                                else -> StudioColors.OutlineVariant
+                                                            },
+                                                            shape = RoundedCornerShape(10.dp)
+                                                        )
+                                                        .clickable {
+                                                            if (isSel) {
+                                                                viewModel.toggleFaceEnabled(f.id)
+                                                            } else {
+                                                                viewModel.selectTargetFace(f.id)
+                                                                highlightFaceId = f.id
+                                                                highlightFaceNonce++
+                                                            }
+                                                        }
                                                 ) {
-                                                    StudioFilterChip(
-                                                        label = if (viewModel.groupSwapApplyAll) "Mode: All" else "Mode: Sel",
-                                                        selected = true,
-                                                        selectedContainerColor = if (viewModel.groupSwapApplyAll) StudioColors.TertiaryContainer else StudioColors.PrimaryContainer,
-                                                        selectedContentColor = if (viewModel.groupSwapApplyAll) StudioColors.OnTertiaryContainer else StudioColors.OnPrimaryContainer,
-                                                        onClick = { viewModel.updateGroupSwapApplyAll(!viewModel.groupSwapApplyAll) }
+                                                    if (targetThumb != null) {
+                                                        Image(
+                                                            bitmap = targetThumb.asImageBitmap(),
+                                                            contentDescription = "Person ${idx + 1}",
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+                                                    }
+                                                    Text(
+                                                        "#${idx + 1}",
+                                                        color = Color.White,
+                                                        fontSize = 8.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopStart)
+                                                            .padding(2.dp)
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(StudioColors.FloatingGlass)
+                                                            .padding(horizontal = 3.dp)
                                                     )
-                                                    if (selFace.assignedProfileId != null) {
-                                                        StudioFilterChip(
-                                                            label = "Keep Orig",
-                                                            selected = true,
-                                                            selectedContainerColor = StudioColors.DangerContainer,
-                                                            selectedContentColor = StudioColors.Danger,
-                                                            onClick = { viewModel.clearSelectedFaceSwap() }
-                                                        )
-                                                    }
-                                                    if (swappedCount > 1) {
-                                                        StudioFilterChip(
-                                                            label = "Sync",
-                                                            selected = true,
-                                                            selectedContainerColor = StudioColors.SecondaryContainer,
-                                                            selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                            onClick = { viewModel.syncAdjustmentsToAllFaces() }
-                                                        )
-                                                    }
                                                 }
                                             }
-
-                                            Row(
-                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                faces.forEachIndexed { idx, f ->
-                                                    val isSel = viewModel.selectedFaceId == f.id
-                                                    val isSwapped = f.enabled && f.assignedProfileId != null
-                                                    val targetThumb = targetThumbCache[f.id]
-                                                    val donorCutout = if (isSwapped) {
-                                                        (f.assignedAngleId?.let { angleCutoutCache[it] ?: angleBitmapCache[it] })
-                                                            ?: f.assignedProfileId?.let { profileCache[it] }
-                                                    } else null
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(54.dp)
-                                                            .clip(RoundedCornerShape(12.dp))
-                                                            .background(StudioColors.SurfaceContainerHigh)
-                                                            .border(
-                                                                width = if (isSel) 2.2.dp else 1.dp,
-                                                                color = when {
-                                                                    isSel -> StudioColors.Secondary
-                                                                    isSwapped -> StudioColors.Tertiary
-                                                                    else -> StudioColors.OutlineVariant
-                                                                },
-                                                                shape = RoundedCornerShape(12.dp)
-                                                            )
-                                                            .clickable {
-                                                                if (isSel) {
-                                                                    viewModel.toggleFaceEnabled(f.id)
-                                                                } else {
-                                                                    viewModel.selectTargetFace(f.id)
-                                                                    highlightFaceId = f.id
-                                                                    highlightFaceNonce++
-                                                                }
-                                                            }
-                                                    ) {
-                                                        if (targetThumb != null) {
-                                                            Image(
-                                                                bitmap = targetThumb.asImageBitmap(),
-                                                                contentDescription = "Person ${idx + 1}",
-                                                                contentScale = ContentScale.Crop,
-                                                                modifier = Modifier.fillMaxSize()
-                                                            )
-                                                        }
-                                                        Text(
-                                                            "#${idx + 1}",
-                                                            color = Color.White,
-                                                            fontSize = 9.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            modifier = Modifier
-                                                                .align(Alignment.TopStart)
-                                                                .padding(3.dp)
-                                                                .clip(RoundedCornerShape(5.dp))
-                                                                .background(StudioColors.FloatingGlass)
-                                                                .padding(horizontal = 4.dp, vertical = 1.dp)
-                                                        )
-                                                        if (donorCutout != null) {
-                                                            Image(
-                                                                bitmap = donorCutout.asImageBitmap(),
-                                                                contentDescription = "Paired face",
-                                                                contentScale = ContentScale.Fit,
-                                                                modifier = Modifier
-                                                                    .align(Alignment.BottomEnd)
-                                                                    .padding(3.dp)
-                                                                    .size(22.dp)
-                                                                    .clip(CircleShape)
-                                                                    .background(StudioColors.TertiaryContainer)
-                                                                    .border(1.dp, StudioColors.Tertiary, CircleShape)
-                                                            )
-                                                        } else {
-                                                            Text(
-                                                                "Orig",
-                                                                color = StudioColors.TextPrimary,
-                                                                fontSize = 8.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                modifier = Modifier
-                                                                    .align(Alignment.BottomEnd)
-                                                                    .padding(3.dp)
-                                                                    .clip(RoundedCornerShape(5.dp))
-                                                                    .background(StudioColors.FloatingGlass)
-                                                                    .padding(horizontal = 4.dp, vertical = 1.dp)
-                                                            )
-                                                        }
-                                                    }
-                                                }
+                                            StudioFilterChip(
+                                                label = if (viewModel.groupSwapApplyAll) "All ($swappedCount/${faces.size})" else "Sel Only",
+                                                selected = true,
+                                                selectedContainerColor = if (viewModel.groupSwapApplyAll) StudioColors.TertiaryContainer else StudioColors.PrimaryContainer,
+                                                selectedContentColor = if (viewModel.groupSwapApplyAll) StudioColors.OnTertiaryContainer else StudioColors.OnPrimaryContainer,
+                                                onClick = { viewModel.updateGroupSwapApplyAll(!viewModel.groupSwapApplyAll) }
+                                            )
+                                            if (selFace.assignedProfileId != null) {
+                                                StudioFilterChip(
+                                                    label = "Keep Orig",
+                                                    selected = true,
+                                                    selectedContainerColor = StudioColors.DangerContainer,
+                                                    selectedContentColor = StudioColors.Danger,
+                                                    onClick = { viewModel.clearSelectedFaceSwap() }
+                                                )
+                                            }
+                                            if (swappedCount > 1) {
+                                                StudioFilterChip(
+                                                    label = "Sync",
+                                                    selected = true,
+                                                    selectedContainerColor = StudioColors.SecondaryContainer,
+                                                    selectedContentColor = StudioColors.OnSecondaryContainer,
+                                                    onClick = { viewModel.syncAdjustmentsToAllFaces() }
+                                                )
                                             }
                                         }
                                     }
 
                                     if (viewModel.splitCompareEnabled) {
-                                        StudioSectionCard {
-                                            StudioSliderRow(
-                                                label = "Before / After Split",
-                                                valueText = "${viewModel.splitComparePercent.toInt()}%",
-                                                value = viewModel.splitComparePercent,
-                                                onValueChange = { viewModel.splitComparePercent = it },
-                                                valueRange = 5f..95f,
-                                                accentColor = StudioColors.Secondary
-                                            )
-                                        }
+                                        StudioSliderRow(
+                                            label = "Before / After Split",
+                                            valueText = "${viewModel.splitComparePercent.toInt()}%",
+                                            value = viewModel.splitComparePercent,
+                                            onValueChange = {
+                                                viewModel.splitComparePercent = it
+                                                liveDragLabel = "Before / After Split · ${it.toInt()}%"
+                                            },
+                                            onDragStateChange = { dragging ->
+                                                isSliderInteracting = dragging
+                                                liveDragLabel = if (dragging) "Before / After Split · ${viewModel.splitComparePercent.toInt()}%" else null
+                                            },
+                                            showHeader = !isSliderInteracting,
+                                            valueRange = 5f..95f,
+                                            accentColor = StudioColors.Secondary
+                                        )
                                     }
                                 }
 
                                 1 -> {
-                                    StudioSectionCard {
-                                        StudioSliderRow(
-                                            label = "Swap Opacity",
-                                            valueText = "${adj.swapStrength}%",
-                                            value = adj.swapStrength.toFloat(),
-                                            onValueChange = { viewModel.adjustments = adj.copy(swapStrength = it.toInt()) },
-                                            valueRange = 0f..100f
-                                        )
-                                        StudioSliderRow(
-                                            label = "Edge Feather",
-                                            valueText = "${adj.featherRadius}px",
-                                            value = adj.featherRadius.toFloat(),
-                                            onValueChange = { viewModel.adjustments = adj.copy(featherRadius = it.toInt()) },
-                                            valueRange = 8f..45f,
-                                            accentColor = StudioColors.Secondary
-                                        )
+                                    // Tab 1: Blend — 1 sub-tool chip strip + 1 single active slider
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .graphicsLayer { alpha = chromeAlpha },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Row(
                                             modifier = Modifier
-                                                .fillMaxWidth()
+                                                .weight(1f)
                                                 .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            StudioFilterChip(
-                                                label = "Skin Match",
-                                                selected = adj.skinToneMatch,
-                                                onClick = { viewModel.adjustments = adj.copy(skinToneMatch = !adj.skinToneMatch) }
-                                            )
-                                            StudioFilterChip(
-                                                label = "Smart Edge",
-                                                selected = adj.smartBlend,
-                                                selectedContainerColor = StudioColors.SecondaryContainer,
-                                                selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                onClick = { viewModel.adjustments = adj.copy(smartBlend = !adj.smartBlend) }
-                                            )
-                                            StudioFilterChip(
-                                                label = "${segmentedLayers?.summary?.totalLayerCount ?: 2}-Layer Cut",
-                                                selected = adj.preserveTargetLayers,
-                                                selectedContainerColor = StudioColors.TertiaryContainer,
-                                                selectedContentColor = StudioColors.OnTertiaryContainer,
-                                                onClick = { viewModel.adjustments = adj.copy(preserveTargetLayers = !adj.preserveTargetLayers) }
-                                            )
-                                        }
-                                    }
-
-                                    StudioSectionCard {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                StudioSliderRow(
-                                                    label = "Brightness",
-                                                    valueText = "${adj.brightness.toInt()}",
-                                                    value = adj.brightness,
-                                                    onValueChange = { viewModel.adjustments = adj.copy(brightness = it) },
-                                                    valueRange = -40f..40f
-                                                )
-                                                StudioSliderRow(
-                                                    label = "Saturation",
-                                                    valueText = "${adj.saturation.toInt()}",
-                                                    value = adj.saturation,
-                                                    onValueChange = { viewModel.adjustments = adj.copy(saturation = it) },
-                                                    valueRange = -40f..40f
-                                                )
-                                            }
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                StudioSliderRow(
-                                                    label = "Contrast",
-                                                    valueText = "${adj.contrast.toInt()}",
-                                                    value = adj.contrast,
-                                                    onValueChange = { viewModel.adjustments = adj.copy(contrast = it) },
-                                                    valueRange = -35f..60f
-                                                )
-                                                StudioSliderRow(
-                                                    label = "Warmth",
-                                                    valueText = "${adj.warmth.toInt()}",
-                                                    value = adj.warmth,
-                                                    onValueChange = { viewModel.adjustments = adj.copy(warmth = it) },
-                                                    valueRange = -30f..30f,
-                                                    accentColor = StudioColors.Warning
+                                            listOf(
+                                                "Feather",
+                                                "Opacity",
+                                                "Skin Ref",
+                                                "Bright",
+                                                "Contrast",
+                                                "Sat",
+                                                "Warmth",
+                                                "Forehead",
+                                                "Grain"
+                                            ).forEach { chip ->
+                                                StudioFilterChip(
+                                                    label = chip,
+                                                    selected = activeBlendChip == chip,
+                                                    onClick = { activeBlendChip = chip }
                                                 )
                                             }
                                         }
-                                        StudioSliderRow(
-                                            label = "Forehead Tone Blend",
-                                            valueText = "${adj.foreheadToneHarmonize}%",
-                                            value = adj.foreheadToneHarmonize.toFloat(),
-                                            onValueChange = { viewModel.adjustments = adj.copy(foreheadToneHarmonize = it.toInt()) },
-                                            valueRange = 0f..100f,
-                                            accentColor = StudioColors.Tertiary
-                                        )
-                                        StudioSliderRow(
-                                            label = "Skin Grain Match",
-                                            valueText = "${adj.skinTextureMatch}%",
-                                            value = adj.skinTextureMatch.toFloat(),
-                                            onValueChange = { viewModel.adjustments = adj.copy(skinTextureMatch = it.toInt()) },
-                                            valueRange = 0f..100f,
-                                            accentColor = StudioColors.Secondary
-                                        )
+                                        IconButton(
+                                            onClick = { isDeckExpanded = false },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.ExpandMore, contentDescription = "Collapse", tint = StudioColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                        }
                                     }
 
-                                    if (renderedBitmap != null) {
-                                        val manualPatch = adj.manualSkinPatch
-                                        StudioSectionCard {
+                                    when (activeBlendChip) {
+                                        "Opacity" -> {
+                                            StudioSliderRow(
+                                                label = "Swap Opacity",
+                                                valueText = "${adj.swapStrength}%",
+                                                value = adj.swapStrength.toFloat(),
+                                                onValueChange = {
+                                                    val v = it.roundToInt()
+                                                    viewModel.adjustments = adj.copy(swapStrength = v)
+                                                    liveDragLabel = "Swap Opacity · $v%"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Swap Opacity · ${adj.swapStrength}%" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 0f..100f
+                                            )
+                                        }
+                                        "Bright" -> {
+                                            StudioSliderRow(
+                                                label = "Brightness",
+                                                valueText = "${adj.brightness.roundToInt()}",
+                                                value = adj.brightness,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(brightness = it)
+                                                    liveDragLabel = "Brightness · ${it.roundToInt()}"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Brightness · ${adj.brightness.roundToInt()}" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = -40f..40f
+                                            )
+                                        }
+                                        "Contrast" -> {
+                                            StudioSliderRow(
+                                                label = "Contrast",
+                                                valueText = "${adj.contrast.roundToInt()}",
+                                                value = adj.contrast,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(contrast = it)
+                                                    liveDragLabel = "Contrast · ${it.roundToInt()}"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Contrast · ${adj.contrast.roundToInt()}" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = -35f..60f
+                                            )
+                                        }
+                                        "Sat" -> {
+                                            StudioSliderRow(
+                                                label = "Saturation",
+                                                valueText = "${adj.saturation.roundToInt()}",
+                                                value = adj.saturation,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(saturation = it)
+                                                    liveDragLabel = "Saturation · ${it.roundToInt()}"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Saturation · ${adj.saturation.roundToInt()}" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = -40f..40f
+                                            )
+                                        }
+                                        "Warmth" -> {
+                                            StudioSliderRow(
+                                                label = "Warmth",
+                                                valueText = "${adj.warmth.roundToInt()}",
+                                                value = adj.warmth,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(warmth = it)
+                                                    liveDragLabel = "Warmth · ${it.roundToInt()}"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Warmth · ${adj.warmth.roundToInt()}" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = -30f..30f,
+                                                accentColor = StudioColors.Warning
+                                            )
+                                        }
+                                        "Forehead" -> {
+                                            StudioSliderRow(
+                                                label = "Forehead Tone Blend",
+                                                valueText = "${adj.foreheadToneHarmonize}%",
+                                                value = adj.foreheadToneHarmonize.toFloat(),
+                                                onValueChange = {
+                                                    val v = it.roundToInt()
+                                                    viewModel.adjustments = adj.copy(foreheadToneHarmonize = v)
+                                                    liveDragLabel = "Forehead Tone · $v%"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Forehead Tone · ${adj.foreheadToneHarmonize}%" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 0f..100f,
+                                                accentColor = StudioColors.Tertiary
+                                            )
+                                        }
+                                        "Grain" -> {
+                                            StudioSliderRow(
+                                                label = "Skin Grain Match",
+                                                valueText = "${adj.skinTextureMatch}%",
+                                                value = adj.skinTextureMatch.toFloat(),
+                                                onValueChange = {
+                                                    val v = it.roundToInt()
+                                                    viewModel.adjustments = adj.copy(skinTextureMatch = v)
+                                                    liveDragLabel = "Skin Grain · $v%"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Skin Grain · ${adj.skinTextureMatch}%" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 0f..100f,
+                                                accentColor = StudioColors.Secondary
+                                            )
+                                        }
+                                        "Skin Ref" -> {
+                                            val manualPatch = adj.manualSkinPatch
                                             Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    if (manualPatch != null) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(20.dp)
-                                                                .clip(CircleShape)
-                                                                .background(
-                                                                    Color(
-                                                                        (manualPatch.sampledRed / 255f).coerceIn(0f, 1f),
-                                                                        (manualPatch.sampledGreen / 255f).coerceIn(0f, 1f),
-                                                                        (manualPatch.sampledBlue / 255f).coerceIn(0f, 1f)
-                                                                    )
-                                                                )
-                                                                .border(1.5.dp, Color.White, CircleShape)
-                                                        )
-                                                    } else {
-                                                        Icon(Icons.Default.Colorize, contentDescription = null, tint = StudioColors.TextSecondary, modifier = Modifier.size(18.dp))
-                                                    }
-                                                    Spacer(Modifier.width(8.dp))
-                                                    Text(
-                                                        if (manualPatch != null) "Skin Ref: Target Patch" else "Skin Ref: Auto Face",
-                                                        color = StudioColors.TextPrimary,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = FontWeight.SemiBold
-                                                    )
-                                                }
-                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                    if (manualPatch != null) {
-                                                        StudioFilterChip(
-                                                            label = "Auto",
-                                                            selected = false,
-                                                            onClick = { viewModel.clearManualSkinPatch() }
-                                                        )
-                                                    }
-                                                    StudioFilterChip(
-                                                        label = if (isSamplingSkin) "Done" else "Sample Skin",
-                                                        selected = isSamplingSkin,
-                                                        selectedContainerColor = StudioColors.WarningContainer,
-                                                        selectedContentColor = StudioColors.Warning,
-                                                        onClick = {
-                                                            val nextSample = !isSamplingSkin
-                                                            if (nextSample) {
-                                                                viewModel.isCutoutBrushMode = false
-                                                                viewModel.adjustments = adj.copy(showGeometricMesh = false)
-                                                            }
-                                                            viewModel.isSkinSamplingMode = nextSample
+                                                StudioFilterChip(
+                                                    label = if (adj.skinToneMatch) "Skin Match: ON" else "Skin Match: OFF",
+                                                    selected = adj.skinToneMatch,
+                                                    onClick = { viewModel.adjustments = adj.copy(skinToneMatch = !adj.skinToneMatch) }
+                                                )
+                                                StudioFilterChip(
+                                                    label = if (isSamplingSkin) "Done Sampling" else "Sample Skin",
+                                                    selected = isSamplingSkin,
+                                                    icon = Icons.Default.Colorize,
+                                                    selectedContainerColor = StudioColors.WarningContainer,
+                                                    selectedContentColor = StudioColors.Warning,
+                                                    onClick = {
+                                                        val nextSample = !isSamplingSkin
+                                                        if (nextSample) {
+                                                            viewModel.isCutoutBrushMode = false
+                                                            viewModel.adjustments = adj.copy(showGeometricMesh = false)
                                                         }
+                                                        viewModel.isSkinSamplingMode = nextSample
+                                                    }
+                                                )
+                                                if (manualPatch != null) {
+                                                    StudioFilterChip(
+                                                        label = "Reset Auto",
+                                                        selected = false,
+                                                        onClick = { viewModel.clearManualSkinPatch() }
                                                     )
                                                 }
                                             }
@@ -2125,29 +2089,101 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                     label = "Sample Patch Size",
                                                     valueText = "${(manualPatch.radiusRatio * 1000).toInt()}",
                                                     value = manualPatch.radiusRatio,
-                                                    onValueChange = { viewModel.updateSkinSampleRadius(it) },
+                                                    onValueChange = {
+                                                        viewModel.updateSkinSampleRadius(it)
+                                                        liveDragLabel = "Sample Size · ${(it * 1000).toInt()}"
+                                                    },
+                                                    onDragStateChange = { d ->
+                                                        isSliderInteracting = d
+                                                        liveDragLabel = if (d) "Sample Size · ${(manualPatch.radiusRatio * 1000).toInt()}" else null
+                                                    },
+                                                    showHeader = !isSliderInteracting,
                                                     valueRange = 0.014f..0.075f,
                                                     accentColor = StudioColors.Warning
                                                 )
                                             }
                                         }
+                                        else -> {
+                                            // "Feather" default
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                StudioFilterChip(
+                                                    label = "Skin Match",
+                                                    selected = adj.skinToneMatch,
+                                                    onClick = { viewModel.adjustments = adj.copy(skinToneMatch = !adj.skinToneMatch) }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Smart Edge",
+                                                    selected = adj.smartBlend,
+                                                    selectedContainerColor = StudioColors.SecondaryContainer,
+                                                    selectedContentColor = StudioColors.OnSecondaryContainer,
+                                                    onClick = { viewModel.adjustments = adj.copy(smartBlend = !adj.smartBlend) }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "${segmentedLayers?.summary?.totalLayerCount ?: 2}-Layer Cut",
+                                                    selected = adj.preserveTargetLayers,
+                                                    selectedContainerColor = StudioColors.TertiaryContainer,
+                                                    selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                    onClick = { viewModel.adjustments = adj.copy(preserveTargetLayers = !adj.preserveTargetLayers) }
+                                                )
+                                            }
+                                            StudioSliderRow(
+                                                label = "Edge Feather",
+                                                valueText = "${adj.featherRadius}px",
+                                                value = adj.featherRadius.toFloat(),
+                                                onValueChange = {
+                                                    val v = it.roundToInt()
+                                                    viewModel.adjustments = adj.copy(featherRadius = v)
+                                                    liveDragLabel = "Edge Feather · ${v}px"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Edge Feather · ${adj.featherRadius}px" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 8f..45f,
+                                                accentColor = StudioColors.Secondary
+                                            )
+                                        }
                                     }
                                 }
 
                                 2 -> {
-                                    StudioSectionCard {
+                                    // Tab 2: Cutout — 1 sub-tool chip strip + 1 single active control
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .graphicsLayer { alpha = chromeAlpha },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             StudioFilterChip(
+                                                label = "Layers (${segmentedLayers?.objectLayers?.size ?: 0})",
+                                                selected = activeCutoutChip == "Layers",
+                                                selectedContainerColor = StudioColors.TertiaryContainer,
+                                                selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                onClick = { activeCutoutChip = "Layers" }
+                                            )
+                                            StudioFilterChip(
                                                 label = "Protect",
-                                                selected = isCutoutBrush && !isMagicTap && viewModel.cutoutBrushProtect,
+                                                selected = activeCutoutChip == "Protect" || (isCutoutBrush && !isMagicTap && viewModel.cutoutBrushProtect),
                                                 icon = Icons.Default.Brush,
                                                 selectedContainerColor = StudioColors.DangerContainer,
                                                 selectedContentColor = StudioColors.Danger,
-                                                modifier = Modifier.weight(1f),
                                                 onClick = {
+                                                    activeCutoutChip = "Protect"
                                                     viewModel.isSkinSamplingMode = false
                                                     viewModel.adjustments = adj.copy(showGeometricMesh = false)
                                                     viewModel.cutoutMagicTapMode = false
@@ -2157,12 +2193,12 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                             )
                                             StudioFilterChip(
                                                 label = "Restore",
-                                                selected = isCutoutBrush && !isMagicTap && !viewModel.cutoutBrushProtect,
+                                                selected = activeCutoutChip == "Restore" || (isCutoutBrush && !isMagicTap && !viewModel.cutoutBrushProtect),
                                                 icon = Icons.Default.ContentCut,
                                                 selectedContainerColor = StudioColors.SecondaryContainer,
                                                 selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                modifier = Modifier.weight(1f),
                                                 onClick = {
+                                                    activeCutoutChip = "Restore"
                                                     viewModel.isSkinSamplingMode = false
                                                     viewModel.adjustments = adj.copy(showGeometricMesh = false)
                                                     viewModel.cutoutMagicTapMode = false
@@ -2171,273 +2207,575 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                 }
                                             )
                                             StudioFilterChip(
-                                                label = "Magic Tap",
-                                                selected = isCutoutBrush && isMagicTap,
+                                                label = "Magic",
+                                                selected = activeCutoutChip == "Magic" || (isCutoutBrush && isMagicTap),
                                                 icon = Icons.Default.AutoAwesome,
                                                 selectedContainerColor = StudioColors.PrimaryContainer,
                                                 selectedContentColor = StudioColors.OnPrimaryContainer,
-                                                modifier = Modifier.weight(1f),
                                                 onClick = {
+                                                    activeCutoutChip = "Magic"
                                                     viewModel.isSkinSamplingMode = false
                                                     viewModel.adjustments = adj.copy(showGeometricMesh = false)
                                                     viewModel.cutoutMagicTapMode = true
                                                     viewModel.isCutoutBrushMode = true
                                                 }
                                             )
+                                            StudioFilterChip(
+                                                label = "Forehead",
+                                                selected = activeCutoutChip == "Forehead",
+                                                selectedContainerColor = StudioColors.TertiaryContainer,
+                                                selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                onClick = { activeCutoutChip = "Forehead" }
+                                            )
                                         }
+                                        IconButton(
+                                            onClick = { isDeckExpanded = false },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.ExpandMore, contentDescription = "Collapse", tint = StudioColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
 
-                                        if (isCutoutBrush && isMagicTap) {
+                                    when (activeCutoutChip) {
+                                        "Protect", "Restore" -> {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                StudioFilterChip(
+                                                    label = "Size",
+                                                    selected = cutoutBrushSliderKind == "Size",
+                                                    onClick = { cutoutBrushSliderKind = "Size" }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Hardness",
+                                                    selected = cutoutBrushSliderKind == "Hardness",
+                                                    onClick = { cutoutBrushSliderKind = "Hardness" }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Overlay",
+                                                    selected = viewModel.cutoutShowOverlay,
+                                                    icon = if (viewModel.cutoutShowOverlay) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                                    onClick = { viewModel.cutoutShowOverlay = !viewModel.cutoutShowOverlay }
+                                                )
+                                                if (viewModel.canUndoCutoutMask) {
+                                                    StudioFilterChip(
+                                                        label = "Undo",
+                                                        selected = true,
+                                                        icon = Icons.Default.Undo,
+                                                        selectedContainerColor = StudioColors.SecondaryContainer,
+                                                        selectedContentColor = StudioColors.OnSecondaryContainer,
+                                                        onClick = { viewModel.undoCutoutStroke() }
+                                                    )
+                                                }
+                                                if (viewModel.cutoutProtectionMask != null) {
+                                                    StudioFilterChip(
+                                                        label = "Clear Mask",
+                                                        selected = true,
+                                                        selectedContainerColor = StudioColors.DangerContainer,
+                                                        selectedContentColor = StudioColors.Danger,
+                                                        onClick = { viewModel.clearCutoutMask() }
+                                                    )
+                                                }
+                                            }
+                                            if (cutoutBrushSliderKind == "Hardness") {
+                                                StudioSliderRow(
+                                                    label = "Brush Hardness",
+                                                    valueText = "${viewModel.cutoutBrushHardness.roundToInt()}%",
+                                                    value = viewModel.cutoutBrushHardness,
+                                                    onValueChange = {
+                                                        viewModel.cutoutBrushHardness = it
+                                                        liveDragLabel = "Brush Hardness · ${it.roundToInt()}%"
+                                                    },
+                                                    onDragStateChange = { d ->
+                                                        isSliderInteracting = d
+                                                        liveDragLabel = if (d) "Brush Hardness · ${viewModel.cutoutBrushHardness.roundToInt()}%" else null
+                                                    },
+                                                    showHeader = !isSliderInteracting,
+                                                    valueRange = 10f..100f,
+                                                    accentColor = StudioColors.Danger
+                                                )
+                                            } else {
+                                                StudioSliderRow(
+                                                    label = "Brush Size",
+                                                    valueText = "${viewModel.cutoutBrushSizePx.roundToInt()}px",
+                                                    value = viewModel.cutoutBrushSizePx,
+                                                    onValueChange = {
+                                                        viewModel.cutoutBrushSizePx = it
+                                                        liveDragLabel = "Brush Size · ${it.roundToInt()}px"
+                                                    },
+                                                    onDragStateChange = { d ->
+                                                        isSliderInteracting = d
+                                                        liveDragLabel = if (d) "Brush Size · ${viewModel.cutoutBrushSizePx.roundToInt()}px" else null
+                                                    },
+                                                    showHeader = !isSliderInteracting,
+                                                    valueRange = 10f..90f,
+                                                    accentColor = StudioColors.Danger
+                                                )
+                                            }
+                                        }
+                                        "Magic" -> {
+                                            val detectedObjects = segmentedLayers?.objectLayers ?: emptyList()
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    "Tap hair or jewelry on photo",
+                                                    color = StudioColors.TextSecondary,
+                                                    fontSize = 11.sp
+                                                )
+                                                if (detectedObjects.any { it.id.startsWith("layer-magic-") }) {
+                                                    StudioFilterChip(
+                                                        label = "Clear Magic",
+                                                        selected = true,
+                                                        selectedContainerColor = StudioColors.DangerContainer,
+                                                        selectedContentColor = StudioColors.Danger,
+                                                        onClick = { viewModel.clearMagicCutouts() }
+                                                    )
+                                                }
+                                            }
                                             StudioSliderRow(
-                                                label = "Magic Tap Tolerance",
-                                                valueText = "${viewModel.cutoutMagicTolerance.toInt()}",
+                                                label = "Magic Tolerance",
+                                                valueText = "${viewModel.cutoutMagicTolerance.roundToInt()}",
                                                 value = viewModel.cutoutMagicTolerance,
-                                                onValueChange = { viewModel.cutoutMagicTolerance = it },
+                                                onValueChange = {
+                                                    viewModel.cutoutMagicTolerance = it
+                                                    liveDragLabel = "Magic Tolerance · ${it.roundToInt()}"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Magic Tolerance · ${viewModel.cutoutMagicTolerance.roundToInt()}" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
                                                 valueRange = 10f..90f
                                             )
-                                            Text(
-                                                "Tap any hair strand, earring, tikka, or hand on the photo to extract a layer.",
-                                                color = StudioColors.Primary,
-                                                fontSize = 11.sp
-                                            )
-                                        } else {
-                                            StudioSliderRow(
-                                                label = "Brush Size",
-                                                valueText = "${viewModel.cutoutBrushSizePx.toInt()}px",
-                                                value = viewModel.cutoutBrushSizePx,
-                                                onValueChange = { viewModel.cutoutBrushSizePx = it },
-                                                valueRange = 10f..90f,
-                                                accentColor = StudioColors.Danger
-                                            )
-                                            StudioSliderRow(
-                                                label = "Brush Hardness",
-                                                valueText = "${viewModel.cutoutBrushHardness.toInt()}%",
-                                                value = viewModel.cutoutBrushHardness,
-                                                onValueChange = { viewModel.cutoutBrushHardness = it },
-                                                valueRange = 10f..100f,
-                                                accentColor = StudioColors.Danger
-                                            )
                                         }
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            val shiftPct = (adj.foreheadCutShift * 100).toInt()
-                                            Box(modifier = Modifier.weight(1f)) {
+                                        "Forehead" -> {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                StudioFilterChip(
+                                                    label = "Forehead Cut",
+                                                    selected = foreheadSliderKind == "Cut",
+                                                    selectedContainerColor = StudioColors.TertiaryContainer,
+                                                    selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                    onClick = { foreheadSliderKind = "Cut" }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Edge Softness",
+                                                    selected = foreheadSliderKind == "Softness",
+                                                    selectedContainerColor = StudioColors.TertiaryContainer,
+                                                    selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                    onClick = { foreheadSliderKind = "Softness" }
+                                                )
+                                            }
+                                            if (foreheadSliderKind == "Softness") {
+                                                StudioSliderRow(
+                                                    label = "Edge Softness",
+                                                    valueText = "${(adj.foreheadSoftness * 100).roundToInt()}%",
+                                                    value = adj.foreheadSoftness,
+                                                    onValueChange = {
+                                                        viewModel.adjustments = adj.copy(foreheadSoftness = it)
+                                                        liveDragLabel = "Edge Softness · ${(it * 100).roundToInt()}%"
+                                                    },
+                                                    onValueChangeFinished = { viewModel.resegmentTargetLayers(silent = true) },
+                                                    onDragStateChange = { d ->
+                                                        isSliderInteracting = d
+                                                        liveDragLabel = if (d) "Edge Softness · ${(adj.foreheadSoftness * 100).roundToInt()}%" else null
+                                                    },
+                                                    showHeader = !isSliderInteracting,
+                                                    valueRange = 0.15f..1.0f,
+                                                    accentColor = StudioColors.Tertiary
+                                                )
+                                            } else {
+                                                val shiftPct = (adj.foreheadCutShift * 100).roundToInt()
                                                 StudioSliderRow(
                                                     label = "Forehead Cut",
                                                     valueText = "${if (shiftPct > 0) "+" else ""}$shiftPct%",
                                                     value = adj.foreheadCutShift,
-                                                    onValueChange = { viewModel.adjustments = adj.copy(foreheadCutShift = it) },
+                                                    onValueChange = {
+                                                        val np = (it * 100).roundToInt()
+                                                        viewModel.adjustments = adj.copy(foreheadCutShift = it)
+                                                        liveDragLabel = "Forehead Cut · ${if (np > 0) "+" else ""}$np%"
+                                                    },
                                                     onValueChangeFinished = { viewModel.resegmentTargetLayers(silent = true) },
+                                                    onDragStateChange = { d ->
+                                                        isSliderInteracting = d
+                                                        liveDragLabel = if (d) "Forehead Cut · ${if (shiftPct > 0) "+" else ""}$shiftPct%" else null
+                                                    },
+                                                    showHeader = !isSliderInteracting,
                                                     valueRange = -0.14f..0.14f,
                                                     accentColor = StudioColors.Tertiary
                                                 )
                                             }
-                                            Box(modifier = Modifier.weight(1f)) {
-                                                StudioSliderRow(
-                                                    label = "Edge Softness",
-                                                    valueText = "${(adj.foreheadSoftness * 100).toInt()}%",
-                                                    value = adj.foreheadSoftness,
-                                                    onValueChange = { viewModel.adjustments = adj.copy(foreheadSoftness = it) },
-                                                    onValueChangeFinished = { viewModel.resegmentTargetLayers(silent = true) },
-                                                    valueRange = 0.15f..1.0f,
-                                                    accentColor = StudioColors.Tertiary
-                                                )
-                                            }
                                         }
-                                    }
-
-                                    StudioSectionCard {
-                                        Text(
-                                            text = segmentedLayers?.summary?.decisionNote ?: "Adaptive Object Cutout Layers",
-                                            color = StudioColors.TextSecondary,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            StudioFilterChip(
-                                                label = "Bg",
-                                                selected = adj.showBackgroundLayer,
-                                                onClick = { viewModel.adjustments = adj.copy(showBackgroundLayer = !adj.showBackgroundLayer) }
-                                            )
-                                            StudioFilterChip(
-                                                label = "Face",
-                                                selected = adj.showFaceLayer,
-                                                onClick = { viewModel.adjustments = adj.copy(showFaceLayer = !adj.showFaceLayer) }
-                                            )
-                                            StudioFilterChip(
-                                                label = "Cutouts (${segmentedLayers?.objectLayers?.size ?: 0})",
-                                                selected = adj.showForeLayers && adj.preserveTargetLayers,
-                                                selectedContainerColor = StudioColors.TertiaryContainer,
-                                                selectedContentColor = StudioColors.OnTertiaryContainer,
-                                                onClick = { viewModel.adjustments = adj.copy(showForeLayers = !adj.showForeLayers) }
-                                            )
-                                            StudioFilterChip(
-                                                label = if (viewModel.isSegmentingLayers) "Scanning..." else "Auto-Scan",
-                                                selected = viewModel.isSegmentingLayers,
-                                                icon = Icons.Default.Refresh,
-                                                selectedContainerColor = StudioColors.SecondaryContainer,
-                                                selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                onClick = {
-                                                    if (renderedBitmap != null && !viewModel.isSegmentingLayers) {
-                                                        viewModel.resegmentTargetLayers()
-                                                    }
-                                                }
-                                            )
-                                        }
-
-                                        val detectedObjects = segmentedLayers?.objectLayers ?: emptyList()
-                                        if (detectedObjects.isNotEmpty()) {
+                                        else -> {
+                                            // "Layers" compact strips
+                                            val detectedObjects = segmentedLayers?.objectLayers ?: emptyList()
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                detectedObjects.forEach { objLayer ->
-                                                    val chipColor = when (objLayer.kind) {
-                                                        CutoutLayerKind.FOREHEAD -> StudioColors.TertiaryContainer
-                                                        CutoutLayerKind.HAIR -> StudioColors.DangerContainer
-                                                        CutoutLayerKind.HAND_FINGER -> StudioColors.WarningContainer
-                                                        CutoutLayerKind.ACCESSORY -> StudioColors.SecondaryContainer
-                                                        CutoutLayerKind.OBJECT -> StudioColors.PrimaryContainer
-                                                    }
-                                                    val isVisible = adj.preserveTargetLayers && adj.showForeLayers && (objLayer.id !in adj.hiddenLayerIds)
-                                                    StudioFilterChip(
-                                                        label = "${objLayer.name} ${objLayer.coveragePct}%",
-                                                        selected = isVisible,
-                                                        selectedContainerColor = chipColor,
-                                                        selectedContentColor = Color.White,
-                                                        onClick = { viewModel.toggleCutoutObjectLayer(objLayer.id) }
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            StudioFilterChip(
-                                                label = "Hair/Jewel",
-                                                selected = adj.autoMaskHair || adj.autoMaskAccessories,
-                                                selectedContainerColor = StudioColors.DangerContainer,
-                                                selectedContentColor = StudioColors.Danger,
-                                                onClick = {
-                                                    val enabled = !(adj.autoMaskHair || adj.autoMaskAccessories)
-                                                    viewModel.adjustments = adj.copy(autoMaskHair = enabled, autoMaskAccessories = enabled)
-                                                    viewModel.resegmentTargetLayers()
-                                                }
-                                            )
-                                            StudioFilterChip(
-                                                label = "Hands/Obj",
-                                                selected = adj.autoMaskObjects,
-                                                selectedContainerColor = StudioColors.WarningContainer,
-                                                selectedContentColor = StudioColors.Warning,
-                                                onClick = {
-                                                    viewModel.adjustments = adj.copy(autoMaskObjects = !adj.autoMaskObjects)
-                                                    viewModel.resegmentTargetLayers()
-                                                }
-                                            )
-                                            StudioFilterChip(
-                                                label = "Overlay",
-                                                selected = viewModel.cutoutShowOverlay,
-                                                icon = if (viewModel.cutoutShowOverlay) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                                onClick = { viewModel.cutoutShowOverlay = !viewModel.cutoutShowOverlay }
-                                            )
-                                            if (viewModel.canUndoCutoutMask) {
                                                 StudioFilterChip(
-                                                    label = "Undo",
-                                                    selected = true,
-                                                    icon = Icons.Default.Undo,
+                                                    label = "Bg",
+                                                    selected = adj.showBackgroundLayer,
+                                                    onClick = { viewModel.adjustments = adj.copy(showBackgroundLayer = !adj.showBackgroundLayer) }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Face",
+                                                    selected = adj.showFaceLayer,
+                                                    onClick = { viewModel.adjustments = adj.copy(showFaceLayer = !adj.showFaceLayer) }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Top Layers",
+                                                    selected = adj.showForeLayers && adj.preserveTargetLayers,
+                                                    selectedContainerColor = StudioColors.TertiaryContainer,
+                                                    selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                    onClick = { viewModel.adjustments = adj.copy(showForeLayers = !adj.showForeLayers) }
+                                                )
+                                                StudioFilterChip(
+                                                    label = if (viewModel.isSegmentingLayers) "Scanning..." else "Auto-Scan",
+                                                    selected = viewModel.isSegmentingLayers,
+                                                    icon = Icons.Default.Refresh,
                                                     selectedContainerColor = StudioColors.SecondaryContainer,
                                                     selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                    onClick = { viewModel.undoCutoutStroke() }
+                                                    onClick = {
+                                                        if (renderedBitmap != null && !viewModel.isSegmentingLayers) {
+                                                            viewModel.resegmentTargetLayers()
+                                                        }
+                                                    }
                                                 )
-                                            }
-                                            if (viewModel.cutoutProtectionMask != null) {
                                                 StudioFilterChip(
-                                                    label = "Clear Mask",
-                                                    selected = true,
+                                                    label = "Hair/Jewel",
+                                                    selected = adj.autoMaskHair || adj.autoMaskAccessories,
                                                     selectedContainerColor = StudioColors.DangerContainer,
                                                     selectedContentColor = StudioColors.Danger,
-                                                    onClick = { viewModel.clearCutoutMask() }
+                                                    onClick = {
+                                                        val enabled = !(adj.autoMaskHair || adj.autoMaskAccessories)
+                                                        viewModel.adjustments = adj.copy(autoMaskHair = enabled, autoMaskAccessories = enabled)
+                                                        viewModel.resegmentTargetLayers()
+                                                    }
+                                                )
+                                                StudioFilterChip(
+                                                    label = "Props",
+                                                    selected = adj.autoMaskObjects,
+                                                    selectedContainerColor = StudioColors.WarningContainer,
+                                                    selectedContentColor = StudioColors.Warning,
+                                                    onClick = {
+                                                        viewModel.adjustments = adj.copy(autoMaskObjects = !adj.autoMaskObjects)
+                                                        viewModel.resegmentTargetLayers()
+                                                    }
                                                 )
                                             }
-                                            if (detectedObjects.any { it.id.startsWith("layer-magic-") }) {
-                                                StudioFilterChip(
-                                                    label = "Clear Magic",
-                                                    selected = false,
-                                                    onClick = { viewModel.clearMagicCutouts() }
-                                                )
+                                            if (detectedObjects.isNotEmpty()) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState())
+                                                        .graphicsLayer { alpha = chromeAlpha },
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    detectedObjects.forEach { objLayer ->
+                                                        val chipColor = when (objLayer.kind) {
+                                                            CutoutLayerKind.FOREHEAD -> StudioColors.TertiaryContainer
+                                                            CutoutLayerKind.HAIR -> StudioColors.DangerContainer
+                                                            CutoutLayerKind.HAND_FINGER -> StudioColors.WarningContainer
+                                                            CutoutLayerKind.ACCESSORY -> StudioColors.SecondaryContainer
+                                                            CutoutLayerKind.OBJECT -> StudioColors.PrimaryContainer
+                                                        }
+                                                        val isVisible = adj.preserveTargetLayers && adj.showForeLayers && (objLayer.id !in adj.hiddenLayerIds)
+                                                        StudioFilterChip(
+                                                            label = "${objLayer.name} ${objLayer.coveragePct}%",
+                                                            selected = isVisible,
+                                                            selectedContainerColor = chipColor,
+                                                            selectedContentColor = Color.White,
+                                                            onClick = { viewModel.toggleCutoutObjectLayer(objLayer.id) }
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
 
                                 3 -> {
-                                    VirtualLightingStudioPanel(
-                                        light = adj.virtualLight,
-                                        onLightChange = { viewModel.adjustments = adj.copy(virtualLight = it) },
-                                        onAutoMatchTarget = targetBmp?.let { bmp ->
-                                            {
-                                                val refFace = faces.firstOrNull { it.id == viewModel.selectedFaceId }
-                                                    ?: faces.firstOrNull { it.enabled }
-                                                    ?: faces.firstOrNull()
-                                                val estimated = VirtualLightingStudioShader.estimateTargetLightEnvironment(
-                                                    targetBitmap = bmp,
-                                                    faceCenterX = refFace?.let { (it.boxLeft + it.boxRight) * 0.5f },
-                                                    faceCenterY = refFace?.let { (it.boxTop + it.boxBottom) * 0.5f },
-                                                    faceWidth = refFace?.let { it.boxRight - it.boxLeft },
-                                                    faceHeight = refFace?.let { it.boxBottom - it.boxTop }
-                                                )
-                                                viewModel.adjustments = adj.copy(virtualLight = estimated)
-                                            }
-                                        }
-                                    )
-                                }
-
-                                4 -> {
-                                    StudioSectionCard {
-                                        StudioSliderRow(
-                                            label = "Face Scale",
-                                            valueText = "${(adj.scale * 100).toInt()}%",
-                                            value = adj.scale,
-                                            onValueChange = { viewModel.adjustments = adj.copy(scale = it) },
-                                            valueRange = 0.75f..1.35f
-                                        )
-                                        StudioSliderRow(
-                                            label = "Head Tilt",
-                                            valueText = "${adj.rotation.toInt()}°",
-                                            value = adj.rotation,
-                                            onValueChange = { viewModel.adjustments = adj.copy(rotation = it) },
-                                            valueRange = -25f..25f,
-                                            accentColor = StudioColors.Secondary
-                                        )
-                                    }
-
-                                    StudioSectionCard {
+                                    // Tab 3: Light — 1-row presets + 1 single active slider by default; 3D Dome opens only on tap
+                                    val light = adj.virtualLight
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .graphicsLayer { alpha = chromeAlpha },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
+                                            StudioFilterChip(
+                                                label = "Intensity",
+                                                selected = activeLightChip == "Intensity",
+                                                selectedContainerColor = StudioColors.WarningContainer,
+                                                selectedContentColor = StudioColors.Warning,
+                                                onClick = { activeLightChip = "Intensity" }
+                                            )
+                                            StudioFilterChip(
+                                                label = "Warmth",
+                                                selected = activeLightChip == "Warmth",
+                                                selectedContainerColor = StudioColors.WarningContainer,
+                                                selectedContentColor = StudioColors.Warning,
+                                                onClick = { activeLightChip = "Warmth" }
+                                            )
+                                            StudioFilterChip(
+                                                label = "3D Dome",
+                                                selected = activeLightChip == "Dome",
+                                                selectedContainerColor = StudioColors.PrimaryContainer,
+                                                selectedContentColor = StudioColors.OnPrimaryContainer,
+                                                onClick = { activeLightChip = "Dome" }
+                                            )
+                                            StudioFilterChip(
+                                                label = if (light.enabled) "Light: ON" else "Light: OFF",
+                                                selected = light.enabled,
+                                                selectedContainerColor = StudioColors.TertiaryContainer,
+                                                selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                onClick = { viewModel.adjustments = adj.copy(virtualLight = light.copy(enabled = !light.enabled)) }
+                                            )
+                                            if (targetBmp != null) {
+                                                StudioFilterChip(
+                                                    label = "Auto",
+                                                    selected = false,
+                                                    icon = Icons.Default.AutoAwesome,
+                                                    onClick = {
+                                                        val refFace = faces.firstOrNull { it.id == viewModel.selectedFaceId }
+                                                            ?: faces.firstOrNull { it.enabled }
+                                                            ?: faces.firstOrNull()
+                                                        val estimated = VirtualLightingStudioShader.estimateTargetLightEnvironment(
+                                                            targetBitmap = targetBmp,
+                                                            faceCenterX = refFace?.let { (it.boxLeft + it.boxRight) * 0.5f },
+                                                            faceCenterY = refFace?.let { (it.boxTop + it.boxBottom) * 0.5f },
+                                                            faceWidth = refFace?.let { it.boxRight - it.boxLeft },
+                                                            faceHeight = refFace?.let { it.boxBottom - it.boxTop }
+                                                        )
+                                                        viewModel.adjustments = adj.copy(virtualLight = estimated)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { isDeckExpanded = false },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.ExpandMore, contentDescription = "Collapse", tint = StudioColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+
+                                    if (activeLightChip == "Dome") {
+                                        VirtualLightingStudioPanel(
+                                            light = light,
+                                            onLightChange = { viewModel.adjustments = adj.copy(virtualLight = it) },
+                                            onAutoMatchTarget = targetBmp?.let { bmp ->
+                                                {
+                                                    val refFace = faces.firstOrNull { it.id == viewModel.selectedFaceId }
+                                                        ?: faces.firstOrNull { it.enabled }
+                                                        ?: faces.firstOrNull()
+                                                    val estimated = VirtualLightingStudioShader.estimateTargetLightEnvironment(
+                                                        targetBitmap = bmp,
+                                                        faceCenterX = refFace?.let { (it.boxLeft + it.boxRight) * 0.5f },
+                                                        faceCenterY = refFace?.let { (it.boxTop + it.boxBottom) * 0.5f },
+                                                        faceWidth = refFace?.let { it.boxRight - it.boxLeft },
+                                                        faceHeight = refFace?.let { it.boxBottom - it.boxTop }
+                                                    )
+                                                    viewModel.adjustments = adj.copy(virtualLight = estimated)
+                                                }
+                                            },
+                                            compact = true,
+                                            onDragStateChange = { dragging, label ->
+                                                isSliderInteracting = dragging
+                                                liveDragLabel = label
+                                            }
+                                        )
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                                .graphicsLayer { alpha = chromeAlpha },
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            listOf(
+                                                Triple("Left", 180f, 30f),
+                                                Triple("Top", 270f, 44f),
+                                                Triple("Key", 315f, 38f),
+                                                Triple("Right", 0f, 30f)
+                                            ).forEach { (presetLabel, dir, elev) ->
+                                                val isNear = light.enabled && kotlin.math.abs(((light.directionDeg - dir + 540f) % 360f) - 180f) < 22f
+                                                StudioFilterChip(
+                                                    label = presetLabel,
+                                                    selected = isNear,
+                                                    selectedContainerColor = StudioColors.WarningContainer,
+                                                    selectedContentColor = StudioColors.Warning,
+                                                    onClick = {
+                                                        viewModel.adjustments = adj.copy(
+                                                            virtualLight = light.copy(enabled = true, directionDeg = dir, elevationDeg = elev)
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                        if (activeLightChip == "Warmth") {
+                                            StudioSliderRow(
+                                                label = "Light Warmth",
+                                                valueText = "${(light.warmth * 100f).roundToInt()}",
+                                                value = light.warmth,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(virtualLight = light.copy(enabled = true, warmth = it))
+                                                    liveDragLabel = "Light Warmth · ${(it * 100f).roundToInt()}"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Light Warmth · ${(adj.virtualLight.warmth * 100f).roundToInt()}" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = -0.35f..0.55f,
+                                                accentColor = Color(0xFFFB923C)
+                                            )
+                                        } else {
+                                            StudioSliderRow(
+                                                label = "Light Intensity",
+                                                valueText = "${(light.intensity * 100f).roundToInt()}%",
+                                                value = light.intensity,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(virtualLight = light.copy(enabled = true, intensity = it))
+                                                    liveDragLabel = "Light Intensity · ${(it * 100f).roundToInt()}%"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Light Intensity · ${(adj.virtualLight.intensity * 100f).roundToInt()}%" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 0f..1f,
+                                                accentColor = StudioColors.Warning
+                                            )
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    // Tab 4: Align — 1 sub-tool chip strip + 1 single active slider
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .graphicsLayer { alpha = chromeAlpha },
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            StudioFilterChip(
+                                                label = "Scale",
+                                                selected = activeAlignChip == "Scale",
+                                                onClick = { activeAlignChip = "Scale" }
+                                            )
+                                            StudioFilterChip(
+                                                label = "Tilt",
+                                                selected = activeAlignChip == "Tilt",
+                                                onClick = { activeAlignChip = "Tilt" }
+                                            )
+                                            StudioFilterChip(
+                                                label = "Expr",
+                                                selected = activeAlignChip == "Expr",
+                                                selectedContainerColor = StudioColors.TertiaryContainer,
+                                                selectedContentColor = StudioColors.OnTertiaryContainer,
+                                                onClick = { activeAlignChip = "Expr" }
+                                            )
+                                            StudioFilterChip(
+                                                label = if (adj.showGeometricMesh) "Mesh: ON" else "Mesh",
+                                                selected = activeAlignChip == "Mesh" || adj.showGeometricMesh,
+                                                icon = Icons.Default.GridOn,
+                                                selectedContainerColor = StudioColors.SecondaryContainer,
+                                                selectedContentColor = StudioColors.OnSecondaryContainer,
+                                                onClick = {
+                                                    activeAlignChip = "Mesh"
+                                                    val checked = !adj.showGeometricMesh
+                                                    if (checked) {
+                                                        viewModel.isSkinSamplingMode = false
+                                                        viewModel.isCutoutBrushMode = false
+                                                    }
+                                                    viewModel.adjustments = adj.copy(showGeometricMesh = checked)
+                                                }
+                                            )
+                                            StudioFilterChip(
+                                                label = "Reset",
+                                                selected = false,
+                                                icon = Icons.Default.RestartAlt,
+                                                onClick = {
+                                                    viewModel.adjustments = adj.copy(
+                                                        scale = 1.0f,
+                                                        rotation = 0f,
+                                                        offsetX = 0f,
+                                                        offsetY = 0f,
+                                                        expressionAlignEnabled = false,
+                                                        keepTargetMouthInterior = false
+                                                    )
+                                                }
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { isDeckExpanded = false },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Default.ExpandMore, contentDescription = "Collapse", tint = StudioColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+
+                                    when (activeAlignChip) {
+                                        "Tilt" -> {
+                                            StudioSliderRow(
+                                                label = "Head Tilt",
+                                                valueText = "${adj.rotation.roundToInt()}°",
+                                                value = adj.rotation,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(rotation = it)
+                                                    liveDragLabel = "Head Tilt · ${it.roundToInt()}°"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Head Tilt · ${adj.rotation.roundToInt()}°" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = -25f..25f,
+                                                accentColor = StudioColors.Secondary
+                                            )
+                                        }
+                                        "Expr" -> {
                                             Row(
                                                 modifier = Modifier
-                                                    .weight(1f)
-                                                    .horizontalScroll(rememberScrollState()),
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .graphicsLayer { alpha = chromeAlpha },
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
@@ -2449,12 +2787,12 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                     onClick = { viewModel.adjustments = adj.copy(expressionAlignEnabled = !adj.expressionAlignEnabled) }
                                                 )
                                                 StudioFilterChip(
-                                                    label = "Lock Edge",
+                                                    label = "Natural Edge",
                                                     selected = adj.expressionMode == ExpressionAlignMode.LOCK_EDGE,
                                                     onClick = { viewModel.adjustments = adj.copy(expressionMode = ExpressionAlignMode.LOCK_EDGE) }
                                                 )
                                                 StudioFilterChip(
-                                                    label = "Contour",
+                                                    label = "Fit Contour",
                                                     selected = adj.expressionMode == ExpressionAlignMode.CONTOUR_CAGE,
                                                     selectedContainerColor = StudioColors.SecondaryContainer,
                                                     selectedContentColor = StudioColors.OnSecondaryContainer,
@@ -2467,115 +2805,130 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                                     selectedContentColor = StudioColors.Warning,
                                                     onClick = { viewModel.adjustments = adj.copy(keepTargetMouthInterior = !adj.keepTargetMouthInterior) }
                                                 )
-                                            }
-
-                                            // Hold-to-Peek Expression Preview Eye
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = if (isPeekingExpression) StudioColors.PrimaryContainer else StudioColors.SurfaceContainerHigh,
-                                                modifier = Modifier
-                                                    .height(38.dp)
-                                                    .pointerInput(Unit) {
-                                                        awaitEachGesture {
-                                                            awaitFirstDown(requireUnconsumed = false)
-                                                            isPeekingExpression = true
-                                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            try {
-                                                                while (true) {
-                                                                    val ev = awaitPointerEvent()
-                                                                    if (ev.changes.none { it.pressed }) break
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = if (isPeekingExpression) StudioColors.PrimaryContainer else StudioColors.SurfaceContainerHigh,
+                                                    modifier = Modifier
+                                                        .height(36.dp)
+                                                        .pointerInput(Unit) {
+                                                            awaitEachGesture {
+                                                                awaitFirstDown(requireUnconsumed = false)
+                                                                isPeekingExpression = true
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                try {
+                                                                    while (true) {
+                                                                        val ev = awaitPointerEvent()
+                                                                        if (ev.changes.none { it.pressed }) break
+                                                                    }
+                                                                } finally {
+                                                                    isPeekingExpression = false
                                                                 }
-                                                            } finally {
-                                                                isPeekingExpression = false
                                                             }
                                                         }
-                                                    }
-                                            ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    modifier = Modifier.padding(horizontal = 12.dp)
                                                 ) {
-                                                    Icon(
-                                                        Icons.Default.Visibility,
-                                                        contentDescription = "Hold to Preview Expression",
-                                                        tint = if (isPeekingExpression) Color.White else StudioColors.TextSecondary,
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                    Spacer(Modifier.width(5.dp))
-                                                    Text(
-                                                        if (isPeekingExpression) {
-                                                            if (adj.expressionAlignEnabled) "Rigid" else adj.expressionMode.label
-                                                        } else "Peek",
-                                                        color = Color.White,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.SemiBold
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 10.dp)
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.Visibility,
+                                                            contentDescription = "Hold to Preview",
+                                                            tint = if (isPeekingExpression) Color.White else StudioColors.TextSecondary,
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text(
+                                                            if (isPeekingExpression) {
+                                                                if (adj.expressionAlignEnabled) "Rigid" else adj.expressionMode.label
+                                                            } else "Peek",
+                                                            color = Color.White,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            val exprLabel = if (isPeekingExpression) {
+                                                if (adj.expressionAlignEnabled) "Peeking Rigid" else "Peeking ${adj.expressionMode.label}"
+                                            } else {
+                                                "Expression Strength"
+                                            }
+                                            StudioSliderRow(
+                                                label = exprLabel,
+                                                valueText = "${adj.expressionAlignStrength}%",
+                                                value = adj.expressionAlignStrength.toFloat(),
+                                                onValueChange = {
+                                                    val v = it.roundToInt()
+                                                    viewModel.adjustments = adj.copy(expressionAlignStrength = v)
+                                                    liveDragLabel = "Expression · $v%"
+                                                },
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Expression · ${adj.expressionAlignStrength}%" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 0f..100f,
+                                                accentColor = if (adj.expressionAlignEnabled || isPeekingExpression) StudioColors.Tertiary else StudioColors.TextMuted
+                                            )
+                                        }
+                                        "Mesh" -> {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .graphicsLayer { alpha = chromeAlpha },
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    if (adj.showGeometricMesh) "Drag face mesh points directly on the photo" else "Tap Mesh chip above to adjust landmarks",
+                                                    color = StudioColors.TextSecondary,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (faces.isNotEmpty()) {
+                                                    val selId = viewModel.selectedFaceId ?: faces.first().id
+                                                    StudioFilterChip(
+                                                        label = "Reset Mesh",
+                                                        selected = false,
+                                                        icon = Icons.Default.RestartAlt,
+                                                        onClick = { viewModel.resetFaceLandmarks(selId) }
                                                     )
                                                 }
                                             }
                                         }
-
-                                        val exprLabel = if (isPeekingExpression) {
-                                            if (adj.expressionAlignEnabled) "Peeking Rigid" else "Peeking ${adj.expressionMode.label}"
-                                        } else {
-                                            "Expression Strength"
-                                        }
-                                        StudioSliderRow(
-                                            label = exprLabel,
-                                            valueText = "${adj.expressionAlignStrength}%",
-                                            value = adj.expressionAlignStrength.toFloat(),
-                                            onValueChange = { viewModel.adjustments = adj.copy(expressionAlignStrength = it.toInt()) },
-                                            valueRange = 0f..100f,
-                                            accentColor = if (adj.expressionAlignEnabled || isPeekingExpression) StudioColors.Tertiary else StudioColors.TextMuted
-                                        )
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            StudioFilterChip(
-                                                label = "Landmark Mesh",
-                                                selected = adj.showGeometricMesh,
-                                                icon = Icons.Default.GridOn,
-                                                selectedContainerColor = StudioColors.SecondaryContainer,
-                                                selectedContentColor = StudioColors.OnSecondaryContainer,
-                                                onClick = {
-                                                    val checked = !adj.showGeometricMesh
-                                                    if (checked) {
-                                                        viewModel.isSkinSamplingMode = false
-                                                        viewModel.isCutoutBrushMode = false
-                                                    }
-                                                    viewModel.adjustments = adj.copy(showGeometricMesh = checked)
-                                                }
-                                            )
-                                            StudioTonalActionButton(
-                                                label = "Reset Align",
-                                                icon = Icons.Default.RestartAlt,
-                                                onClick = {
-                                                    viewModel.adjustments = adj.copy(
-                                                        scale = 1.0f,
-                                                        rotation = 0f,
-                                                        offsetX = 0f,
-                                                        offsetY = 0f,
-                                                        expressionAlignEnabled = false,
-                                                        keepTargetMouthInterior = false
-                                                    )
+                                        else -> {
+                                            StudioSliderRow(
+                                                label = "Face Scale",
+                                                valueText = "${(adj.scale * 100).roundToInt()}%",
+                                                value = adj.scale,
+                                                onValueChange = {
+                                                    viewModel.adjustments = adj.copy(scale = it)
+                                                    liveDragLabel = "Face Scale · ${(it * 100).roundToInt()}%"
                                                 },
-                                                iconTint = StudioColors.Warning
+                                                onDragStateChange = { d ->
+                                                    isSliderInteracting = d
+                                                    liveDragLabel = if (d) "Face Scale · ${(adj.scale * 100).roundToInt()}%" else null
+                                                },
+                                                showHeader = !isSliderInteracting,
+                                                valueRange = 0.75f..1.35f
                                             )
                                         }
                                     }
                                 }
                             }
                         }
-                        HorizontalDivider(color = StudioColors.SurfaceContainerHighest, thickness = 1.dp)
+                        HorizontalDivider(
+                            color = StudioColors.SurfaceContainerHighest.copy(alpha = chromeAlpha),
+                            thickness = 1.dp
+                        )
                     }
 
-                    // Always-Visible Android Google-Photos Style Bottom Tool Rail
+                    // Always-Visible Compact Bottom Tool Rail
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .graphicsLayer { alpha = bottomRailAlpha }
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {

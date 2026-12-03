@@ -69,7 +69,8 @@ fun VirtualLightingStudioPanel(
     light: VirtualLightConfig,
     onLightChange: (VirtualLightConfig) -> Unit,
     onAutoMatchTarget: (() -> Unit)? = null,
-    compact: Boolean = false
+    compact: Boolean = false,
+    onDragStateChange: ((Boolean, String?) -> Unit)? = null
 ) {
     val latestLight by rememberUpdatedState(light)
 
@@ -199,9 +200,16 @@ fun VirtualLightingStudioPanel(
                                 }
                             }
                             .pointerInput(Unit) {
-                                detectDragGestures { change, _ ->
+                                detectDragGestures(
+                                    onDragStart = {
+                                        onDragStateChange?.invoke(true, "Light Dome · ${latestLight.directionDeg.roundToInt()}°")
+                                    },
+                                    onDragEnd = { onDragStateChange?.invoke(false, null) },
+                                    onDragCancel = { onDragStateChange?.invoke(false, null) }
+                                ) { change, _ ->
                                     change.consume()
                                     updateLightFromTouch(change.position, min(size.width, size.height).toFloat())
+                                    onDragStateChange?.invoke(true, "Light Dome · ${latestLight.directionDeg.roundToInt()}°")
                                 }
                             }
                     ) {
@@ -274,6 +282,9 @@ fun VirtualLightingStudioPanel(
                         valueText = "${(light.intensity * 100f).roundToInt()}%",
                         value = light.intensity,
                         onValueChange = { onLightChange(light.copy(intensity = it)) },
+                        onDragStateChange = { dragging ->
+                            onDragStateChange?.invoke(dragging, if (dragging) "Light Intensity · ${(latestLight.intensity * 100f).roundToInt()}%" else null)
+                        },
                         valueRange = 0f..1f,
                         accentColor = StudioColors.Warning
                     )
@@ -283,6 +294,9 @@ fun VirtualLightingStudioPanel(
                         valueText = "${(light.warmth * 100f).roundToInt()}",
                         value = light.warmth,
                         onValueChange = { onLightChange(light.copy(warmth = it)) },
+                        onDragStateChange = { dragging ->
+                            onDragStateChange?.invoke(dragging, if (dragging) "Light Warmth · ${(latestLight.warmth * 100f).roundToInt()}" else null)
+                        },
                         valueRange = -0.35f..0.55f,
                         accentColor = Color(0xFFFB923C)
                     )
