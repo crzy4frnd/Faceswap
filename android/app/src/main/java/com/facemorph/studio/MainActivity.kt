@@ -121,10 +121,12 @@ fun FaceMorphNativeApp(studioViewModel: StudioViewModel = viewModel()) {
             !studioViewModel.showCustomAssetDialog &&
             !showExitConfirmDialog
     ) {
-        if (studioViewModel.isFullScreenEditor) {
-            studioViewModel.isFullScreenEditor = false
-        } else {
-            showExitConfirmDialog = true
+        when {
+            studioViewModel.isFullScreenEditor -> studioViewModel.isFullScreenEditor = false
+            studioViewModel.activeTab == StudioTab.FACE_STUDIO && studioViewModel.isStudioToolDeckOpen -> {
+                studioViewModel.isStudioToolDeckOpen = false
+            }
+            else -> showExitConfirmDialog = true
         }
     }
 
@@ -156,15 +158,19 @@ fun FaceMorphNativeApp(studioViewModel: StudioViewModel = viewModel()) {
         }
     }
 
-    // Automatically exit full-screen editor when switching to Library/Wardrobe tab
+    // Automatically exit full-screen or tool drawer when switching tabs
     LaunchedEffect(studioViewModel.activeTab) {
         if (studioViewModel.activeTab == StudioTab.VAULT) {
             studioViewModel.isFullScreenEditor = false
         }
+        if (studioViewModel.activeTab != StudioTab.FACE_STUDIO) {
+            studioViewModel.isStudioToolDeckOpen = false
+        }
     }
 
     val showLibraryTopBar = studioViewModel.activeTab == StudioTab.VAULT
-    val showBottomNavBar = !studioViewModel.isFullScreenEditor
+    val showBottomNavBar = !studioViewModel.isFullScreenEditor &&
+        !(studioViewModel.activeTab == StudioTab.FACE_STUDIO && studioViewModel.isStudioToolDeckOpen)
 
     Scaffold(
         containerColor = StudioColors.Background,

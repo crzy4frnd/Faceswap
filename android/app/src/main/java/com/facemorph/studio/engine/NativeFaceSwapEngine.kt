@@ -3,8 +3,6 @@ package com.facemorph.studio.engine
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -534,43 +532,50 @@ object NativeFaceSwapEngine {
         rotateDeg: Float = 0f,
         brightness: Float = 0f,
         contrast: Float = 0f,
-        warmth: Float = 0f
+        highlights: Float = 0f,
+        shadows: Float = 0f,
+        saturation: Float = 0f,
+        warmth: Float = 0f,
+        hue: Float = 0f,
+        clarity: Float = 0f
     ): Bitmap {
         val normRot = ((rotateDeg % 360f) + 360f) % 360f
         val matrix = Matrix().apply {
             if (flipHorizontal) postScale(-1f, 1f, src.width * 0.5f, src.height * 0.5f)
             if (abs(normRot) > 0.05f) postRotate(normRot, src.width * 0.5f, src.height * 0.5f)
         }
-        val transformed = if (flipHorizontal || abs(normRot) > 0.05f) {
+        val out = if (flipHorizontal || abs(normRot) > 0.05f) {
             Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+                .let { bmp -> if (bmp.isMutable) bmp else bmp.copy(Bitmap.Config.ARGB_8888, true).also { bmp.recycle() } }
         } else {
             src.copy(Bitmap.Config.ARGB_8888, true)
         }
 
-        if (abs(brightness) < 0.5f && abs(contrast) < 0.5f && abs(warmth) < 0.5f) {
-            return transformed
-        }
-
-        val out = Bitmap.createBitmap(transformed.width, transformed.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val cScale = (1f + contrast / 100f).coerceIn(0.60f, 1.55f)
-        val bShift = brightness * 1.4f + (1f - cScale) * 128f
-        val rGain = (1f + warmth / 240f).coerceIn(0.84f, 1.18f)
-        val bGain = (1f - warmth / 240f).coerceIn(0.84f, 1.18f)
-
-        val cm = ColorMatrix(
-            floatArrayOf(
-                cScale * rGain, 0f, 0f, 0f, bShift,
-                0f, cScale, 0f, 0f, bShift,
-                0f, 0f, cScale * bGain, 0f, bShift,
-                0f, 0f, 0f, 1f, 0f
+        val hasToneChanges = abs(brightness) >= 0.5f ||
+            abs(contrast) >= 0.5f ||
+            abs(highlights) >= 0.5f ||
+            abs(shadows) >= 0.5f ||
+            abs(saturation) >= 0.5f ||
+            abs(warmth) >= 0.5f ||
+            abs(hue) >= 0.5f
+        if (hasToneChanges) {
+            applyShadowPreservingColorGrade(
+                patch = out,
+                rGain = 1f,
+                gGain = 1f,
+                bGain = 1f,
+                brightness = brightness,
+                contrast = contrast,
+                saturation = saturation,
+                warmth = warmth,
+                highlights = highlights,
+                shadows = shadows,
+                hue = hue
             )
-        )
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(cm)
         }
-        canvas.drawBitmap(transformed, 0f, 0f, paint)
-        if (transformed !== src) transformed.recycle()
+        if (abs(clarity) >= 1f) {
+            applyClaritySharpening(out, clarityAmount = (clarity / 100f).coerceIn(-0.45f, 0.85f))
+        }
         return out
     }
 
@@ -888,7 +893,7 @@ object NativeFaceSwapEngine {
     }
 
     /**
-     * Shadow-preserving skin color grading + PicsArt-grade brightness/contrast/saturation/warmth.
+     * Shadow-preserving skin color grading + full brightness/contrast/highlights/shadows/saturation/warmth/hue.
      * Crucially protects deep shadows (pupils, eyelashes, eyebrows, nostrils) from getting washed out
      * gray when adapting darker skin tones to bright studio portraits.
      */
@@ -900,7 +905,10 @@ object NativeFaceSwapEngine {
         brightness: Float,
         contrast: Float,
         saturation: Float,
-        warmth: Float
+        warmth: Float,
+        highlights: Float = 0f,
+        shadows: Float = 0f,
+        hue: Float = 0f
     ) {
         val w = patch.width
         val h = patch.height
@@ -910,11 +918,17 @@ object NativeFaceSwapEngine {
         val pixels = IntArray(total)
         patch.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val contrastFactor = (1f + (contrast / 100f) * 0.72f).coerceIn(0.60f, 1.55f)
-        val satFactor = (1f + (saturation / 100f) * 0.90f).coerceIn(0.55f, 1.55f)
+        val contrastFactor = (1f + (contrast / 100f) * 0.72f).coerceIn(0.58f, 1.60f)
+        val satFactor = (1f + (saturation / 100f) * 0.90f).coerceIn(0.45f, 1.65f)
         val brightShift = brightness * 1.15f
         val warmR = warmth * 0.55f
         val warmB = -warmth * 0.60f
+        val hiShift = highlights * 1.10f
+        val shShift = shadows * 1.15f
+        val applyHue = abs(hue) >= 0.4f
+        val hueRad = Math.toRadians(hue.coerceIn(-45f, 45f).toDouble())
+        val cosH = cos(hueRad).toFloat()
+        val sinH = sin(hueRad).toFloat()
 
         for (i in 0 until total) {
             val c = pixels[i]
@@ -937,14 +951,31 @@ object NativeFaceSwapEngine {
             val effGg = 1f + (gGain - 1f) * skinWeight * hiCompress
             val effBg = 1f + (bGain - 1f) * skinWeight * hiCompress
 
-            var r = r0 * effRg + warmR * skinWeight + brightShift
-            var g = g0 * effGg + brightShift
-            var b = b0 * effBg + warmB * skinWeight + brightShift
+            // Highlights & Shadows selective tonal curve (keeps true black pupils anchored)
+            val shadowMask = ((0.52f - lumNorm) / 0.44f).coerceIn(0f, 1f) * ((lumNorm - 0.02f) / 0.08f).coerceIn(0f, 1f)
+            val hiMask = ((lumNorm - 0.48f) / 0.42f).coerceIn(0f, 1f)
+            val toneDelta = brightShift + shShift * shadowMask + hiShift * hiMask
+
+            var r = r0 * effRg + warmR * skinWeight + toneDelta
+            var g = g0 * effGg + toneDelta
+            var b = b0 * effBg + warmB * skinWeight + toneDelta
 
             // Midtone S-contrast around 126
             r = (r - 126f) * contrastFactor + 126f
             g = (g - 126f) * contrastFactor + 126f
             b = (b - 126f) * contrastFactor + 126f
+
+            // Luminance-preserving YIQ hue rotation when Hue slider adjusted
+            if (applyHue) {
+                val y = 0.299f * r + 0.587f * g + 0.114f * b
+                val iCh = 0.596f * r - 0.274f * g - 0.322f * b
+                val qCh = 0.211f * r - 0.523f * g + 0.312f * b
+                val iRot = iCh * cosH - qCh * sinH
+                val qRot = iCh * sinH + qCh * cosH
+                r = y + 0.956f * iRot + 0.621f * qRot
+                g = y - 0.272f * iRot - 0.647f * qRot
+                b = y - 1.107f * iRot + 1.704f * qRot
+            }
 
             // Saturation around pixel luminance
             val l = 0.299f * r + 0.587f * g + 0.114f * b
@@ -965,7 +996,7 @@ object NativeFaceSwapEngine {
     private fun applyClaritySharpening(bitmap: Bitmap, clarityAmount: Float = 0.36f) {
         val w = bitmap.width
         val h = bitmap.height
-        if (w < 8 || h < 8 || clarityAmount <= 0.01f) return
+        if (w < 8 || h < 8 || abs(clarityAmount) <= 0.01f) return
 
         val total = w * h
         val src = IntArray(total)
@@ -1018,7 +1049,11 @@ object NativeFaceSwapEngine {
         brightness: Float = 0f,
         contrast: Float = 14f,
         saturation: Float = 6f,
-        warmth: Float = 0f
+        warmth: Float = 0f,
+        highlights: Float = 0f,
+        shadows: Float = 0f,
+        hue: Float = 0f,
+        clarity: Float = 32f
     ): Bitmap {
         val patch = Bitmap.createBitmap(patchW, patchH, Bitmap.Config.ARGB_8888)
         patch.setHasAlpha(true)
@@ -1079,10 +1114,13 @@ object NativeFaceSwapEngine {
             brightness = brightness,
             contrast = contrast,
             saturation = saturation,
-            warmth = warmth
+            warmth = warmth,
+            highlights = highlights,
+            shadows = shadows,
+            hue = hue
         )
 
-        applyClaritySharpening(patch, clarityAmount = 0.38f)
+        applyClaritySharpening(patch, clarityAmount = (clarity / 100f).coerceIn(-0.45f, 0.85f))
 
         if (applyDefaultRadialMask) {
             val innerStop = (0.82f - featherRatio * 0.16f - (if (smartBlend) 0.03f else 0f)).coerceIn(0.62f, 0.86f)
@@ -1223,14 +1261,76 @@ object NativeFaceSwapEngine {
             val targetAngleDeg = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
             val finalAngle = (targetAngleDeg - metrics.rollDeg) + faceAdj.rotation
 
-            val targetEyeMidX = (viewerLeft.x + viewerRight.x) * 0.5f + faceAdj.offsetX
-            val targetEyeMidY = (viewerLeft.y + viewerRight.y) * 0.5f + faceAdj.offsetY
+            var targetEyeMidX = (viewerLeft.x + viewerRight.x) * 0.5f + faceAdj.offsetX
+            var targetEyeMidY = (viewerLeft.y + viewerRight.y) * 0.5f + faceAdj.offsetY
+
+            // Geometric pixel-space ear-side vs outer-eyebrow-edge detection (zero yaw sign ambiguity)
+            val rotHeadRad = Math.toRadians((-targetAngleDeg).toDouble()).toFloat()
+            val cosHead = cos(rotHeadRad)
+            val sinHead = sin(rotHeadRad)
+            fun toTargetHeadRot(px: Float, py: Float): Pair<Float, Float> {
+                val dx = px - targetEyeMidX
+                val dy = py - targetEyeMidY
+                return (dx * cosHead - dy * sinHead) to (dx * sinHead + dy * cosHead)
+            }
+            val (tLeftRotX, _) = toTargetHeadRot(viewerLeft.x, viewerLeft.y)
+            val (tRightRotX, _) = toTargetHeadRot(viewerRight.x, viewerRight.y)
+            val (tNoseRotX, _) = toTargetHeadRot(lm.nose.x, lm.nose.y)
+            val tLeftToNose = max(1f, tNoseRotX - tLeftRotX)
+            val tRightToNose = max(1f, tRightRotX - tNoseRotX)
+            val tNoseAsym = (tLeftToNose - tRightToNose) / max(1f, eyeDist)
+            val sideYawFactor = max(abs(tNoseAsym) * 1.65f, abs(face.yawDeg) / 42f).coerceIn(0f, 1f)
+            val earSideSign = if (sideYawFactor > 0.14f) {
+                if (tLeftToNose >= tRightToNose) -1f else 1f
+            } else {
+                0f
+            }
 
             // Strict isotropic scaling locked to donor aspectRatio -> keeps donor's true proportions (never stretched!)
             val safeAspect = metrics.aspectRatio.coerceIn(0.60f, 1.15f)
-            val faceW = max(32f, eyeDist / max(0.22f, metrics.eyeDistRatio)) * faceAdj.scale
-            val faceH = max(36f, faceW / safeAspect)
+            var faceW = max(32f, eyeDist / max(0.22f, metrics.eyeDistRatio)) * faceAdj.scale
 
+            // Side-face outer eyebrow + outer edge anchor: align donor's turned edge & brow line cleanly onto target
+            if (sideYawFactor > 0.14f && earSideSign != 0f) {
+                val frontSign = -earSideSign
+                val targetBrowRot = (face.leftBrowTop + face.rightBrowTop).map { toTargetHeadRot(it.x, it.y) }
+                val frontBrowRot = targetBrowRot.filter { it.first * frontSign > eyeDist * 0.08f }
+                val targetFrontBrowOuterX = frontBrowRot.maxOfOrNull { it.first * frontSign }
+                val targetFrontBrowTopY = frontBrowRot.minOfOrNull { it.second }
+                val donorFrontEdgeSpan = if (metrics.contourNorm.size >= 12) {
+                    val frontBand = metrics.contourNorm.filter {
+                        it.y in (metrics.eyeMidYRatio - 0.16f)..(metrics.eyeMidYRatio + 0.06f) &&
+                            (it.x - metrics.eyeMidXRatio) * frontSign > 0.04f
+                    }
+                    frontBand.maxOfOrNull { (it.x - metrics.eyeMidXRatio) * frontSign }
+                } else null
+
+                if (targetFrontBrowOuterX != null && donorFrontEdgeSpan != null && donorFrontEdgeSpan > 0.12f) {
+                    val expectedSpanPx = faceW * donorFrontEdgeSpan * 0.92f
+                    val desiredScale = (targetFrontBrowOuterX / max(8f, expectedSpanPx)).coerceIn(0.93f, 1.07f)
+                    faceW *= 1f + (desiredScale - 1f) * sideYawFactor * 0.70f
+
+                    val updatedSpanPx = faceW * donorFrontEdgeSpan * 0.92f
+                    val edgeShiftLocal = ((targetFrontBrowOuterX - updatedSpanPx) * frontSign)
+                        .coerceIn(-eyeDist * 0.10f, eyeDist * 0.10f) * sideYawFactor * 0.65f
+                    val fwdRad = Math.toRadians(targetAngleDeg.toDouble()).toFloat()
+                    targetEyeMidX += edgeShiftLocal * cos(fwdRad)
+                    targetEyeMidY += edgeShiftLocal * sin(fwdRad)
+                }
+
+                if (targetFrontBrowTopY != null) {
+                    val donorBrowAboveEyePx = ((metrics.eyeMidYRatio - metrics.browHeightRatio) * (faceW / safeAspect))
+                        .coerceIn(eyeDist * 0.14f, eyeDist * 0.44f)
+                    val targetBrowAboveEyePx = (-targetFrontBrowTopY).coerceIn(eyeDist * 0.14f, eyeDist * 0.44f)
+                    val browYShift = ((donorBrowAboveEyePx - targetBrowAboveEyePx) * sideYawFactor * 0.45f)
+                        .coerceIn(-eyeDist * 0.08f, eyeDist * 0.08f)
+                    val fwdRad = Math.toRadians(targetAngleDeg.toDouble()).toFloat()
+                    targetEyeMidX += -browYShift * sin(fwdRad)
+                    targetEyeMidY += browYShift * cos(fwdRad)
+                }
+            }
+
+            val faceH = max(36f, faceW / safeAspect)
             val patchW = max(20, faceW.toInt())
             val patchH = max(24, faceH.toInt())
 
@@ -1264,7 +1364,11 @@ object NativeFaceSwapEngine {
                 brightness = faceAdj.brightness,
                 contrast = faceAdj.contrast,
                 saturation = faceAdj.saturation,
-                warmth = faceAdj.warmth
+                warmth = faceAdj.warmth,
+                highlights = faceAdj.highlights,
+                shadows = faceAdj.shadows,
+                hue = faceAdj.hue,
+                clarity = faceAdj.clarity
             )
             flippedTemp?.recycle()
 
@@ -1304,15 +1408,15 @@ object NativeFaceSwapEngine {
                 }
             }
 
-            // Determine clean brow-top cut line in donor patch [0..1] so target's forehead/maang tikka/hair sits ON TOP
-            val targetBrowAvgY = (face.leftBrowTop + face.rightBrowTop)
+            // Determine clean brow-top cut line in donor patch [0..1] strictly above target eyebrow peaks
+            val targetBrowTopY = (face.leftBrowTop + face.rightBrowTop)
                 .takeIf { it.isNotEmpty() }
-                ?.let { pts -> pts.map { it.y }.average().toFloat() }
-            val browBasedCut = if (targetBrowAvgY != null) {
-                val offsetAboveEyes = (targetEyeMidY - targetBrowAvgY).coerceIn(eyeDist * 0.14f, eyeDist * 0.42f)
-                (metrics.eyeMidYRatio - (offsetAboveEyes / max(1f, faceH)) - 0.035f).coerceIn(0.11f, 0.28f)
+                ?.let { pts -> pts.minOf { it.y } }
+            val browBasedCut = if (targetBrowTopY != null) {
+                val offsetAboveEyes = (targetEyeMidY - targetBrowTopY).coerceIn(eyeDist * 0.16f, eyeDist * 0.44f)
+                (metrics.eyeMidYRatio - (offsetAboveEyes / max(1f, faceH)) - 0.045f).coerceIn(0.08f, 0.27f)
             } else {
-                (metrics.eyeMidYRatio - metrics.eyeDistRatio * 0.34f).coerceIn(0.11f, 0.27f)
+                (metrics.eyeMidYRatio - metrics.eyeDistRatio * 0.36f).coerceIn(0.08f, 0.26f)
             }
 
             // Sample target forehead skin cleanly above brow ridge (for Forehead-to-Brow Tone Harmonizer)
@@ -1327,6 +1431,15 @@ object NativeFaceSwapEngine {
                 radiusX = max(5, (eyeDist * 0.28f).toInt()),
                 radiusY = max(4, (eyeDist * 0.14f).toInt())
             )
+
+            val donorCenterX = if (metrics.contourNorm.size >= 12) {
+                metrics.contourNorm.map { it.x }.average().toFloat().coerceIn(0.30f, 0.70f)
+            } else {
+                metrics.eyeMidXRatio.coerceIn(0.30f, 0.70f)
+            }
+            val donorCenterY = if (metrics.contourNorm.size >= 12) {
+                metrics.contourNorm.map { it.y }.average().toFloat().coerceIn(0.38f, 0.62f)
+            } else 0.52f
 
             val autoOcclusions = (faceAdj.autoMaskHair || faceAdj.autoMaskAccessories || faceAdj.autoMaskObjects) && !hasDiscreteLayers
             val useFallbackLayers = faceAdj.preserveTargetLayers && !hasDiscreteLayers
@@ -1348,7 +1461,11 @@ object NativeFaceSwapEngine {
                     (faceAdj.foreheadToneHarmonize / 100f).coerceIn(0f, 1f)
                 } else 0f,
                 targetForeheadSkinRgb = targetForeheadRgb,
-                skinTextureMatch = (faceAdj.skinTextureMatch / 100f).coerceIn(0f, 1f)
+                skinTextureMatch = (faceAdj.skinTextureMatch / 100f).coerceIn(0f, 1f),
+                donorCenterX = donorCenterX,
+                donorCenterY = donorCenterY,
+                earSideSign = earSideSign,
+                sideYawFactor = sideYawFactor
             )
 
             val alpha = ((faceAdj.swapStrength / 100f) * (face.strength / 100f) * 255f)
@@ -1358,11 +1475,11 @@ object NativeFaceSwapEngine {
                 this.alpha = alpha
             }
 
-            // Subtle inner T-zone cavity bed behind swapped features (leaves cheek/jaw feather zones untouched)
+            // Smooth inner target-brow & cheek cavity bed behind swapped core (stops target brows/jaw from ghosting through)
             if (faceAdj.preserveTargetLayers && alpha > 75) {
                 val (sr, sg, sb) = targetSkinRgb ?: autoCheekRgb
                 val cavityColor = Color.argb(
-                    (alpha * 0.58f).toInt().coerceIn(0, 255),
+                    (alpha * 0.72f).toInt().coerceIn(0, 255),
                     sr.toInt().coerceIn(0, 255),
                     sg.toInt().coerceIn(0, 255),
                     sb.toInt().coerceIn(0, 255)
@@ -1373,16 +1490,16 @@ object NativeFaceSwapEngine {
                     sg.toInt().coerceIn(0, 255),
                     sb.toInt().coerceIn(0, 255)
                 )
-                val cavX = targetEyeMidX * 0.56f + lm.lips.x * 0.44f
-                val cavY = targetEyeMidY * 0.48f + lm.lips.y * 0.52f
-                val cavRx = max(8f, eyeDist * 0.56f * faceAdj.scale)
-                val cavRy = max(10f, abs(lm.lips.y - targetEyeMidY) * 0.48f * faceAdj.scale)
+                val cavX = targetEyeMidX * 0.62f + lm.nose.x * 0.38f
+                val cavY = targetEyeMidY * 0.60f + lm.lips.y * 0.40f
+                val cavRx = max(10f, eyeDist * 0.72f * faceAdj.scale)
+                val cavRy = max(12f, abs(lm.lips.y - targetEyeMidY) * 0.76f * faceAdj.scale)
                 val cavShader = RadialGradient(
                     0f,
                     0f,
                     1f,
                     intArrayOf(cavityColor, cavityColor, cavityTrans),
-                    floatArrayOf(0f, 0.45f, 1f),
+                    floatArrayOf(0f, 0.56f, 1f),
                     Shader.TileMode.CLAMP
                 )
                 val cavPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1396,7 +1513,7 @@ object NativeFaceSwapEngine {
                 swapCanvas.restoreToCount(cSave)
             }
 
-            // LAYER 2 (Face-behind-hair): Unstretched, sharp, color-matched donor face
+            // LAYER 2 (Face-behind-hair): Unstretched, sharp, color-matched donor face sitting ON target
             swapCanvas.drawBitmap(patch, swapMatrix, compositePaint)
             patch.recycle()
 

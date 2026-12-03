@@ -346,3 +346,114 @@ fun VirtualLightingStudioPanel(
         }
     }
 }
+
+@Composable
+fun CompactLightDomePad(
+    light: VirtualLightConfig,
+    onLightChange: (VirtualLightConfig) -> Unit,
+    padSize: androidx.compose.ui.unit.Dp = 68.dp,
+    onDragStateChange: ((Boolean, String?) -> Unit)? = null
+) {
+    val latestLight by rememberUpdatedState(light)
+    fun updateLightFromTouch(pos: Offset, canvasSizePx: Float) {
+        val cx = canvasSizePx * 0.5f
+        val cy = canvasSizePx * 0.5f
+        val maxR = maxOf(8f, canvasSizePx * 0.44f)
+        val dx = pos.x - cx
+        val dy = pos.y - cy
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        val normDist = (dist / maxR).coerceIn(0f, 1f)
+        val rawDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+        val dirDeg = ((rawDeg % 360f) + 360f) % 360f
+        val elevDeg = (72f - normDist * 82f).coerceIn(-10f, 72f)
+        onLightChange(
+            latestLight.copy(
+                enabled = true,
+                directionDeg = dirDeg,
+                elevationDeg = elevDeg
+            )
+        )
+    }
+
+    val shaderPaint = remember { NativePaint(NativePaint.ANTI_ALIAS_FLAG) }
+
+    Canvas(
+        modifier = Modifier
+            .size(padSize)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    updateLightFromTouch(offset, min(size.width, size.height).toFloat())
+                }
+            }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = {
+                        onDragStateChange?.invoke(true, "Light Angle · ${latestLight.directionDeg.roundToInt()}°")
+                    },
+                    onDragEnd = { onDragStateChange?.invoke(false, null) },
+                    onDragCancel = { onDragStateChange?.invoke(false, null) }
+                ) { change, _ ->
+                    change.consume()
+                    updateLightFromTouch(change.position, min(size.width, size.height).toFloat())
+                    onDragStateChange?.invoke(true, "Light Angle · ${latestLight.directionDeg.roundToInt()}°")
+                }
+            }
+    ) {
+        val r = min(size.width, size.height) * 0.46f
+        val center = Offset(size.width * 0.5f, size.height * 0.5f)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            drawIntoCanvas { canvas ->
+                shaderPaint.shader = VirtualLightingStudioShader.createDomePreviewRuntimeShader(
+                    widthPx = size.width,
+                    heightPx = size.height,
+                    light = light
+                )
+                canvas.nativeCanvas.drawCircle(center.x, center.y, r, shaderPaint)
+            }
+        } else {
+            val azRad = light.directionDeg * (PI.toFloat() / 180f)
+            val highlightOffset = Offset(
+                center.x + cos(azRad) * r * 0.42f,
+                center.y + sin(azRad) * r * 0.42f
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFFFDE68A), Color(0xFF475569), Color(0xFF0F172A)),
+                    center = highlightOffset,
+                    radius = r * 1.35f
+                ),
+                radius = r,
+                center = center
+            )
+        }
+
+        drawCircle(
+            color = Color(0x5594A3B8),
+            radius = r,
+            center = center,
+            style = Stroke(width = 1.4f)
+        )
+        drawCircle(
+            color = Color(0x3394A3B8),
+            radius = r * 0.52f,
+            center = center,
+            style = Stroke(width = 1.0f)
+        )
+
+        val normDist = ((72f - light.elevationDeg) / 82f).coerceIn(0f, 1f)
+        val azRad = light.directionDeg * (PI.toFloat() / 180f)
+        val handlePos = Offset(
+            center.x + cos(azRad) * r * 0.92f * normDist,
+            center.y + sin(azRad) * r * 0.92f * normDist
+        )
+        drawLine(
+            color = Color(0x88FBBF24),
+            start = center,
+            end = handlePos,
+            strokeWidth = 1.5f
+        )
+        drawCircle(color = Color(0xEE0E1015), radius = 7.5f, center = handlePos)
+        drawCircle(color = StudioColors.Warning, radius = 5.4f, center = handlePos)
+    }
+}

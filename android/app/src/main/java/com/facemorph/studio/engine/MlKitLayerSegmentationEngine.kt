@@ -273,15 +273,72 @@ object MlKitLayerSegmentationEngine {
                 return (dx * cosR - dy * sinR) to (dx * sinR + dy * cosR)
             }
 
-            val clampedCutShift = foreheadCutShift.coerceIn(-0.14f, 0.14f)
-            val browPts = face.leftBrowTop + face.rightBrowTop
-            val browRotY = if (browPts.isNotEmpty()) {
-                browPts.map { toHeadRot(it.x, it.y).second }.average().toFloat()
+            val (leftEyeRotX, _) = toHeadRot(viewerLeft.x, viewerLeft.y)
+            val (rightEyeRotX, _) = toHeadRot(viewerRight.x, viewerRight.y)
+            val (noseRotX, _) = toHeadRot(lm.nose.x, lm.nose.y)
+            val leftEyeToNose = max(1f, noseRotX - leftEyeRotX)
+            val rightEyeToNose = max(1f, rightEyeRotX - noseRotX)
+            val noseAsym = (leftEyeToNose - rightEyeToNose) / max(1f, eyeDist)
+            val sideYawFactor = max(abs(noseAsym) * 1.65f, abs(face.yawDeg) / 42f).coerceIn(0f, 1f)
+            val earSideSign = if (sideYawFactor > 0.14f) {
+                if (leftEyeToNose >= rightEyeToNose) -1f else 1f
             } else {
-                -eyeDist * 0.28f
+                0f
             }
-            val foreCutRotY = (browRotY - eyeDist * (0.10f - clampedCutShift * 1.15f))
-                .coerceIn(-bh * 0.48f, -eyeDist * 0.02f)
+
+            val clampedCutShift = foreheadCutShift.coerceIn(-0.14f, 0.14f)
+            val leftBrowRotPts = face.leftBrowTop.map { toHeadRot(it.x, it.y) }
+            val rightBrowRotPts = face.rightBrowTop.map { toHeadRot(it.x, it.y) }
+            val browRotPts = leftBrowRotPts + rightBrowRotPts
+            val highestBrowRotY = if (browRotPts.isNotEmpty()) {
+                browRotPts.minOf { it.second }
+            } else {
+                -eyeDist * 0.30f
+            }
+            val foreCutRotY = (highestBrowRotY - eyeDist * (0.14f - clampedCutShift * 1.15f))
+                .coerceIn(-bh * 0.50f, -eyeDist * 0.10f)
+
+            val faceHalfWRot = max(18f, bw * 0.52f)
+            val browLutSpanX = faceHalfWRot * 1.35f
+            val browLutBins = 65
+            val browCeilingLut = FloatArray(browLutBins) { highestBrowRotY }
+            if (browRotPts.isNotEmpty()) {
+                val spreadX = eyeDist * 0.22f
+                for (b in 0 until browLutBins) {
+                    val binRotX = -browLutSpanX + (2f * browLutSpanX) * (b.toFloat() / (browLutBins - 1))
+                    var minY = Float.MAX_VALUE
+                    for (pt in browRotPts) {
+                        if (abs(pt.first - binRotX) <= spreadX && pt.second < minY) {
+                            minY = pt.second
+                        }
+                    }
+                    if (minY < Float.MAX_VALUE) {
+                        browCeilingLut[b] = minY
+                    } else {
+                        val edgeLift = (abs(binRotX) / max(1f, faceHalfWRot) - 0.65f).coerceAtLeast(0f) * eyeDist * 0.08f
+                        browCeilingLut[b] = highestBrowRotY + edgeLift
+                    }
+                }
+            }
+            fun lookupBrowCeiling(rotX: Float): Float {
+                val u = ((rotX + browLutSpanX) / max(1f, 2f * browLutSpanX)).coerceIn(0f, 1f)
+                val idx = (u * (browLutBins - 1)).toInt().coerceIn(0, browLutBins - 1)
+                return browCeilingLut[idx]
+            }
+
+            // Brow centers in head-rotated space: keep outer brow & arch shielded while leaving glabella center open for bindi/tikka
+            val lbCx = if (leftBrowRotPts.isNotEmpty()) {
+                leftBrowRotPts.map { it.first }.average().toFloat().coerceAtMost(-eyeDist * 0.38f)
+            } else -eyeDist * 0.48f
+            val lbCy = if (leftBrowRotPts.isNotEmpty()) {
+                leftBrowRotPts.map { it.second }.average().toFloat()
+            } else -eyeDist * 0.24f
+            val rbCx = if (rightBrowRotPts.isNotEmpty()) {
+                rightBrowRotPts.map { it.first }.average().toFloat().coerceAtLeast(eyeDist * 0.38f)
+            } else eyeDist * 0.48f
+            val rbCy = if (rightBrowRotPts.isNotEmpty()) {
+                rightBrowRotPts.map { it.second }.average().toFloat()
+            } else -eyeDist * 0.24f
 
             val roiTotal = rw * rh
             val roiLum = FloatArray(roiTotal)
@@ -330,10 +387,14 @@ object MlKitLayerSegmentationEngine {
                     val nx = (relX * invRx) / jawTaper
                     roiRNorm[idx] = hypot(nx.toDouble(), ny.toDouble()).toFloat()
 
-                    // Sample target hair color in crown above forehead OR side temple hair rim (when top of head is cropped)
+                    // Sample target hair color in crown above forehead OR ear/temple hair rim (preferring ear side on side faces)
                     val isCrownBand = ryHead < foreCutRotY - eyeDist * 0.14f
-                    val isTempleHairBand = abs(rxHead) > bw * 0.44f && ryHead < eyeDist * 0.45f
-                    if (conf > 0.25f && Color.alpha(c) > 40 && (isCrownBand || isTempleHairBand)) {
+                    val isEarTempleBand = if (earSideSign != 0f) {
+                        (rxHead * earSideSign) > bw * 0.36f && ryHead < eyeDist * 0.45f
+                    } else {
+                        abs(rxHead) > bw * 0.44f && ryHead < eyeDist * 0.45f
+                    }
+                    if (conf > 0.25f && Color.alpha(c) > 40 && (isCrownBand || isEarTempleBand)) {
                         val skinDist = abs(r - skinR) + abs(g - skinG) + abs(b - skinB)
                         if (skinDist > 34f || lum < skinLum * 0.74f) {
                             hairSumR += r
@@ -349,7 +410,6 @@ object MlKitLayerSegmentationEngine {
             val hairRefR = if (hasHairSample) hairSumR.toFloat() / hairSampleCount else 32f
             val hairRefG = if (hasHairSample) hairSumG.toFloat() / hairSampleCount else 28f
             val hairRefB = if (hasHairSample) hairSumB.toFloat() / hairSampleCount else 26f
-            val hairRefLum = 0.299f * hairRefR + 0.587f * hairRefG + 0.114f * hairRefB
 
             val darkHairCutoff = min(94f, skinLum * 0.65f + thresholdBias * 0.35f)
             val brightJewelCutoff = max(182f, skinLum + 20f - thresholdBias * 0.3f)
@@ -360,9 +420,8 @@ object MlKitLayerSegmentationEngine {
             var qTail = 0
             var faceAreaPixels = 0
 
-            val faceHalfWRot = max(18f, bw * 0.52f)
             val clampedSoftness = foreheadSoftness.coerceIn(0.15f, 1.0f)
-            val fadeBandY = max(5f, eyeDist * (0.08f + clampedSoftness * 0.28f))
+            val fadeBandY = max(5f, eyeDist * (0.08f + clampedSoftness * 0.26f))
 
             for (ly in 0 until rh) {
                 val rowOff = ly * rw
@@ -381,6 +440,7 @@ object MlKitLayerSegmentationEngine {
                     val rotX = roiRotX[idx]
                     val rotY = roiRotY[idx]
                     val uAbs = abs(rotX / faceHalfWRot)
+                    val colBrowCeiling = lookupBrowCeiling(rotX)
                     val isUpperHairOrCrown = rotY < foreCutRotY - eyeDist * 0.05f
                     if (rVal <= 1.04f) {
                         faceAreaPixels++
@@ -400,10 +460,12 @@ object MlKitLayerSegmentationEngine {
                     val tGrad = (abs(roiLum[rowOff + xR] - roiLum[rowOff + xL]) +
                         abs(roiLum[yDn + lx] - roiLum[yUp + lx])) * 0.5f
 
-                    val archedCutRotY = foreCutRotY - uAbs * (eyeDist * 0.065f)
+                    val archedCutRotY = min(
+                        foreCutRotY - uAbs * (eyeDist * 0.055f),
+                        colBrowCeiling - eyeDist * 0.06f
+                    )
 
-                    // Smooth elliptical inner-face T-zone shield (eyes, nose bridge, cheeks, mouth, chin)
-                    // Replaces hard rectangular boxes so zero straight horizontal/vertical cut lines can ever appear!
+                    // Smooth elliptical inner-face T-zone + eyebrow shields (keeps glabella open for bindi/maang tikka!)
                     val noseLipCy = eyeDist * 0.56f
                     val noseLipRx = max(12f, eyeDist * 0.62f)
                     val noseLipRy = max(16f, eyeDist * 0.72f)
@@ -415,8 +477,12 @@ object MlKitLayerSegmentationEngine {
                     val dLeftEye = hypot(leftEyeDx.toDouble(), eyeDy.toDouble()).toFloat()
                     val dRightEye = hypot(rightEyeDx.toDouble(), eyeDy.toDouble()).toFloat()
 
-                    val coreDist = min(dNoseLip, min(dLeftEye, dRightEye))
-                    // Smooth falloff: 1.0 inside eyes/nose/mouth/lower-cheek core -> 0.0 smoothly outside 1.25
+                    val browRx = max(9f, eyeDist * 0.23f)
+                    val browRy = max(6f, eyeDist * 0.14f)
+                    val dLeftBrow = hypot(((rotX - lbCx) / browRx).toDouble(), ((rotY - lbCy) / browRy).toDouble()).toFloat()
+                    val dRightBrow = hypot(((rotX - rbCx) / browRx).toDouble(), ((rotY - rbCy) / browRy).toDouble()).toFloat()
+
+                    val coreDist = min(min(dNoseLip, min(dLeftEye, dRightEye)), min(dLeftBrow, dRightBrow))
                     val coreShield = if (coreDist <= 0.88f) {
                         1f
                     } else if (coreDist < 1.25f) {
@@ -426,8 +492,8 @@ object MlKitLayerSegmentationEngine {
                         0f
                     }
 
-                    // Do NOT lock bottom jaw / chin / lower cheeks onto the donor face unless truly needed:
-                    // keep lower-face (below eye-nose midpoint) naturally clear so donor face & jaw blend cleanly behind top hair/forehead layers.
+                    // Do NOT lock bottom jaw / chin / lower cheeks onto the donor face unless foreign object crosses rim:
+                    // keep lower-face clear so donor profile face sits naturally ON target without target jaw/brows bleeding through.
                     val lowerFaceClearZone = rotY > eyeDist * 0.16f && coreDist < 1.32f
                     if (coreShield >= 0.96f || lowerFaceClearZone) {
                         continue
@@ -448,11 +514,11 @@ object MlKitLayerSegmentationEngine {
                         sampleBilinearArray(aiFaceMasks.hair, aiFaceMasks.width, aiFaceMasks.height, rx0 + lx, ry0 + ly, w, h)
                     } else 0f
 
-                    // PRIORITY 1: Genuine forehead/crown jewelry & ornaments (maang tikka, bindi, matha patti, crown/veil, glasses rims)
-                    // Restricted cleanly to forehead/glabella/outer-temple zones (never cheeks/nose bridge/lips!)
-                    if (autoMaskAccessories && coreShield < 0.45f && rVal <= 1.16f) {
-                        val inUpperForeZone = rotY < (archedCutRotY + eyeDist * 0.20f) && uAbs < 0.92f
-                        val inGlabellaOrnament = rotY < (eyeDist * 0.04f) && uAbs < 0.18f
+                    // PRIORITY 1: Forehead/crown/glabella jewelry & ornaments (maang tikka, bindi, matha patti, crown/veil, glasses rims)
+                    // Glabella center (uAbs < 0.18f) stays open so ornaments between/above brows always render ON TOP.
+                    val inGlabellaOrnament = rotY < (eyeDist * 0.04f) && uAbs < 0.18f
+                    if (autoMaskAccessories && (coreShield < 0.50f || inGlabellaOrnament) && rVal <= 1.16f) {
+                        val inUpperForeZone = rotY < (archedCutRotY + eyeDist * 0.18f) && uAbs < 0.92f
                         val inOuterTempleRim = rVal > 0.86f && rotY < eyeDist * 0.14f
                         val isRealAiAccessory = aiAccConf > 0.62f && (inUpperForeZone || inGlabellaOrnament) && colorDist > 36f
                         if (isRealAiAccessory) {
@@ -462,7 +528,7 @@ object MlKitLayerSegmentationEngine {
                             val isBrightJewel = tLum > brightJewelCutoff && (tGrad > 8f || sat < 0.24f || colorDist > 38f)
                             val isGoldMetal = r > skinR * 0.78f && (r - b) > 26f && colorDist > 32f &&
                                 ((sat > 0.32f && (r - b) > 36f) || tGrad > 9.5f)
-                            val isColoredGemOrBindi = sat > 0.36f && colorDist > 42f && (inGlabellaOrnament || rotY < archedCutRotY + eyeDist * 0.15f)
+                            val isColoredGemOrBindi = sat > 0.36f && colorDist > 42f && (inGlabellaOrnament || rotY < archedCutRotY + eyeDist * 0.14f)
                             val isDarkBindi = inGlabellaOrnament && uAbs < 0.14f &&
                                 rotY > (archedCutRotY - eyeDist * 0.14f) &&
                                 tLum < skinLum * 0.62f && colorDist > 40f
@@ -484,10 +550,17 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 2: Hair (crown, hairline bangs & side temple hair — never lower cheek/jaw shadows!)
-                    if (cat == CAT_NONE && autoMaskHair && coreShield < 0.35f) {
-                        val inUpperOrTempleHair = rotY < (archedCutRotY + eyeDist * 0.12f) ||
-                            (rotY < eyeDist * 0.28f && (uAbs > 0.78f || rVal > 0.86f))
+                    // PRIORITY 2: Hair (strictly above eyebrow peaks at crown, plus ear-side temple hair — NEVER eyebrows!)
+                    if (cat == CAT_NONE && autoMaskHair && coreShield < 0.28f) {
+                        val isEarSidePixel = earSideSign != 0f && (rotX * earSideSign) > eyeDist * 0.34f
+                        val isFrontProfileRim = earSideSign != 0f && (rotX * earSideSign) < -eyeDist * 0.12f
+                        val inUpperHair = rotY < (colBrowCeiling - eyeDist * 0.03f)
+                        val inSideTempleHair = when {
+                            isEarSidePixel -> rotY < eyeDist * 0.42f && (rVal > 0.80f || uAbs > 0.72f)
+                            isFrontProfileRim -> rotY < (colBrowCeiling - eyeDist * 0.04f) || (rVal > 0.95f && rotY < eyeDist * 0.12f)
+                            else -> rotY < eyeDist * 0.28f && (uAbs > 0.78f || rVal > 0.86f)
+                        }
+                        val inUpperOrTempleHair = inUpperHair || inSideTempleHair
                         val passHairPerson = pConf > 0.08f || rVal <= 1.00f || aiHairConf > 0.48f
                         if (inUpperOrTempleHair && passHairPerson) {
                             val hairDist = if (hasHairSample) {
@@ -501,7 +574,7 @@ object MlKitLayerSegmentationEngine {
                                 colorDist > 26f
                             val isColoredOrLitHair = colorDist > 40f &&
                                 (tLum < skinLum - 14f || tLum > skinLum + 24f) &&
-                                (rotY < archedCutRotY + eyeDist * 0.05f || rVal > 0.86f) &&
+                                (rotY < colBrowCeiling - eyeDist * 0.03f || rVal > 0.86f) &&
                                 sat < 0.58f &&
                                 (tLum < skinLum - 16f || tGrad > 8f || rVal > 0.88f)
 
@@ -530,7 +603,7 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 4: Softly feathered Forehead skin above tilted brow line
+                    // PRIORITY 4: Softly feathered Forehead skin strictly above eyebrow peaks
                     val inForeheadSpan = rVal <= 1.08f || (uAbs < 0.92f && rotY > foreCutRotY - bh * 0.42f)
                     val passForePerson = pConf > 0.08f || rVal <= 0.98f
                     if (cat == CAT_NONE && inForeheadSpan && rotY < archedCutRotY && passForePerson) {
@@ -543,7 +616,7 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    if (coreShield > 0.02f && reveal > 0f && cat != CAT_FOREHEAD) {
+                    if (coreShield > 0.02f && reveal > 0f && cat != CAT_FOREHEAD && cat != CAT_ACCESSORY) {
                         reveal *= (1f - coreShield)
                     }
                     roiAlpha[idx] = reveal
@@ -635,9 +708,9 @@ object MlKitLayerSegmentationEngine {
                         }
                         sum / cnt
                     }
-                    val nextA = if (orig > 0.85f && blurA > 0.72f) orig else blurA
-                    featheredAlpha[idx] = nextA
-                    if (blurredCats[idx] == CAT_NONE && nextA > 0.04f) {
+                    var nextA = if (orig > 0.85f && blurA > 0.72f) orig else blurA
+                    var nextCat = blurredCats[idx]
+                    if (nextCat == CAT_NONE && nextA > 0.04f) {
                         var foundCat = CAT_NONE
                         loopCat@ for (dy in -2..2) {
                             val ny = (y + dy).coerceIn(0, rh - 1)
@@ -650,8 +723,24 @@ object MlKitLayerSegmentationEngine {
                                 }
                             }
                         }
-                        blurredCats[idx] = foundCat
+                        nextCat = foundCat
                     }
+                    // Post-blur guard: never allow forehead/hair blur to bleed downward onto swapped face eyebrows
+                    if (nextCat == CAT_FOREHEAD || nextCat == CAT_HAIR) {
+                        val rxP = roiRotX[idx]
+                        val ryP = roiRotY[idx]
+                        val ceilP = lookupBrowCeiling(rxP)
+                        val uP = abs(rxP / faceHalfWRot)
+                        if (nextCat == CAT_FOREHEAD && ryP >= ceilP - eyeDist * 0.02f) {
+                            nextA = 0f
+                            nextCat = CAT_NONE
+                        } else if (nextCat == CAT_HAIR && uP < 0.78f && ryP >= ceilP - eyeDist * 0.01f) {
+                            nextA = 0f
+                            nextCat = CAT_NONE
+                        }
+                    }
+                    featheredAlpha[idx] = nextA
+                    blurredCats[idx] = nextCat
                 }
             }
             for (i in 0 until roiTotal) {

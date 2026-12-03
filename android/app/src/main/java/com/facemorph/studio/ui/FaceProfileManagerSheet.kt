@@ -117,7 +117,12 @@ fun FaceProfileManagerDialog(
     var editTiltDeg by remember { mutableFloatStateOf(0f) }
     var editBrightness by remember { mutableFloatStateOf(0f) }
     var editContrast by remember { mutableFloatStateOf(0f) }
+    var editHighlights by remember { mutableFloatStateOf(0f) }
+    var editShadows by remember { mutableFloatStateOf(0f) }
+    var editSaturation by remember { mutableFloatStateOf(0f) }
     var editWarmth by remember { mutableFloatStateOf(0f) }
+    var editHue by remember { mutableFloatStateOf(0f) }
+    var editClarity by remember { mutableFloatStateOf(0f) }
     var editPreviewBmp by remember { mutableStateOf<Bitmap?>(null) }
 
     var pendingProfileId by remember { mutableStateOf<String?>(null) }
@@ -131,7 +136,12 @@ fun FaceProfileManagerDialog(
         editTiltDeg = 0f
         editBrightness = 0f
         editContrast = 0f
+        editHighlights = 0f
+        editShadows = 0f
+        editSaturation = 0f
         editWarmth = 0f
+        editHue = 0f
+        editClarity = 0f
         editPreviewBmp = null
     }
 
@@ -238,7 +248,12 @@ fun FaceProfileManagerDialog(
         editTiltDeg,
         editBrightness,
         editContrast,
-        editWarmth
+        editHighlights,
+        editShadows,
+        editSaturation,
+        editWarmth,
+        editHue,
+        editClarity
     ) {
         if (activeEditPair == null || editSourceBmp == null) {
             editPreviewBmp = null
@@ -262,7 +277,12 @@ fun FaceProfileManagerDialog(
                 rotateDeg = totalRot,
                 brightness = editBrightness,
                 contrast = editContrast,
-                warmth = editWarmth
+                highlights = editHighlights,
+                shadows = editShadows,
+                saturation = editSaturation,
+                warmth = editWarmth,
+                hue = editHue,
+                clarity = editClarity
             )
         }
         editPreviewBmp = preview
@@ -413,7 +433,12 @@ fun FaceProfileManagerDialog(
                                 editTiltDeg = 0f
                                 editBrightness = 0f
                                 editContrast = 0f
+                                editHighlights = 0f
+                                editShadows = 0f
+                                editSaturation = 0f
                                 editWarmth = 0f
+                                editHue = 0f
+                                editClarity = 0f
                             },
                             modifier = Modifier.weight(1f)
                         )
@@ -433,22 +458,61 @@ fun FaceProfileManagerDialog(
                             valueText = "${editBrightness.toInt()}",
                             value = editBrightness,
                             onValueChange = { editBrightness = it },
-                            valueRange = -35f..35f
+                            valueRange = -40f..40f
                         )
                         StudioSliderRow(
                             label = "Contrast",
                             valueText = "${editContrast.toInt()}",
                             value = editContrast,
                             onValueChange = { editContrast = it },
-                            valueRange = -35f..35f
+                            valueRange = -35f..50f
                         )
                         StudioSliderRow(
-                            label = "Warmth",
+                            label = "Highlights",
+                            valueText = "${editHighlights.toInt()}",
+                            value = editHighlights,
+                            onValueChange = { editHighlights = it },
+                            valueRange = -45f..45f,
+                            accentColor = StudioColors.Secondary
+                        )
+                        StudioSliderRow(
+                            label = "Shadows",
+                            valueText = "${editShadows.toInt()}",
+                            value = editShadows,
+                            onValueChange = { editShadows = it },
+                            valueRange = -45f..45f
+                        )
+                        StudioSliderRow(
+                            label = "Saturation",
+                            valueText = "${editSaturation.toInt()}",
+                            value = editSaturation,
+                            onValueChange = { editSaturation = it },
+                            valueRange = -45f..45f,
+                            accentColor = StudioColors.Tertiary
+                        )
+                        StudioSliderRow(
+                            label = "Temp",
                             valueText = "${editWarmth.toInt()}",
                             value = editWarmth,
                             onValueChange = { editWarmth = it },
-                            valueRange = -30f..30f,
+                            valueRange = -35f..35f,
                             accentColor = StudioColors.Warning
+                        )
+                        StudioSliderRow(
+                            label = "Hue",
+                            valueText = "${editHue.toInt()}°",
+                            value = editHue,
+                            onValueChange = { editHue = it },
+                            valueRange = -30f..30f,
+                            accentColor = StudioColors.Secondary
+                        )
+                        StudioSliderRow(
+                            label = "Clarity",
+                            valueText = "${editClarity.toInt()}",
+                            value = editClarity,
+                            onValueChange = { editClarity = it },
+                            valueRange = -35f..65f,
+                            accentColor = StudioColors.Tertiary
                         )
                     }
 
@@ -492,7 +556,12 @@ fun FaceProfileManagerDialog(
                                     rotateDeg = editBaseRotateDeg + editTiltDeg,
                                     brightness = editBrightness,
                                     contrast = editContrast,
-                                    warmth = editWarmth
+                                    warmth = editWarmth,
+                                    highlights = editHighlights,
+                                    shadows = editShadows,
+                                    saturation = editSaturation,
+                                    hue = editHue,
+                                    clarity = editClarity
                                 )
                                 editingFacePair = null
                             },

@@ -72,6 +72,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     var activeTab by mutableStateOf(StudioTab.FACE_STUDIO)
     var isFullScreenEditor by mutableStateOf(false)
+    var isStudioToolDeckOpen by mutableStateOf(false)
     var toastMessage by mutableStateOf<String?>(null)
 
     // User-added Face Profiles only (persisted locally inside app vault)
@@ -1441,7 +1442,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 rotateDeg = 0f,
                 brightness = 0f,
                 contrast = 0f,
+                highlights = 0f,
+                shadows = 0f,
+                saturation = 0f,
                 warmth = 0f,
+                hue = 0f,
+                clarity = 0f,
                 sourceOverride = bmp
             )
         }
@@ -1461,7 +1467,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 rotateDeg = 0f,
                 brightness = 0f,
                 contrast = 0f,
+                highlights = 0f,
+                shadows = 0f,
+                saturation = 0f,
                 warmth = 0f,
+                hue = 0f,
+                clarity = 0f,
                 sourceOverride = bmp
             )
         }
@@ -1475,6 +1486,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         brightness: Float,
         contrast: Float,
         warmth: Float,
+        highlights: Float = 0f,
+        shadows: Float = 0f,
+        saturation: Float = 0f,
+        hue: Float = 0f,
+        clarity: Float = 0f,
         sourceOverride: Bitmap? = null
     ) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1485,7 +1501,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 rotateDeg = rotateDeg,
                 brightness = brightness,
                 contrast = contrast,
+                highlights = highlights,
+                shadows = shadows,
+                saturation = saturation,
                 warmth = warmth,
+                hue = hue,
+                clarity = clarity,
                 sourceOverride = sourceOverride
             )
         }
@@ -1498,7 +1519,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         rotateDeg: Float,
         brightness: Float,
         contrast: Float,
+        highlights: Float,
+        shadows: Float,
+        saturation: Float,
         warmth: Float,
+        hue: Float,
+        clarity: Float,
         sourceOverride: Bitmap? = null
     ) {
         val profile = faceProfiles.find { it.id == profileId } ?: return
@@ -1514,7 +1540,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             rotateDeg = rotateDeg,
             brightness = brightness,
             contrast = contrast,
-            warmth = warmth
+            highlights = highlights,
+            shadows = shadows,
+            saturation = saturation,
+            warmth = warmth,
+            hue = hue,
+            clarity = clarity
         )
         val metrics = NativeFaceSwapEngine.detectSourceFaceMetrics(editedBmp)
         val cutoutBmp = NativeFaceSwapEngine.createCutoutFaceAvatar(editedBmp, metrics, 240)
