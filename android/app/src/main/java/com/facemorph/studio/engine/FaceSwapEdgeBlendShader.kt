@@ -307,6 +307,79 @@ object FaceSwapEdgeBlendShader {
             }
         }
 
+        // Sheer Bridal Veil (Ghoonghat) & Sequin Sparkle Detector:
+        // If target face sits behind a tinted translucent veil sprinkled with sequins, preserve
+        // that delicate sheer color tint & glitter highlights IN FRONT of the swapped face.
+        var sequinCount = 0
+        var veilSatSum = 0f
+        var veilCnt = 0
+        val veilY0 = (effectiveForeCut * h).toInt().coerceIn(1, h - 2)
+        val veilY1 = (h * 0.80f).toInt().coerceIn(veilY0 + 1, h - 1)
+        val veilX0 = (w * 0.18f).toInt().coerceIn(1, w - 2)
+        val veilX1 = (w * 0.82f).toInt().coerceIn(veilX0 + 1, w - 1)
+        for (y in veilY0 until veilY1 step max(1, (veilY1 - veilY0) / 36)) {
+            val row = y * w
+            val yU = (y - 1) * w
+            val yD = (y + 1) * w
+            for (x in veilX0 until veilX1 step max(1, (veilX1 - veilX0) / 36)) {
+                val idx = row + x
+                if (rNormGrid[idx] > 0.84f) continue
+                val tc = targetPixels[idx]
+                if (Color.alpha(tc) < 200) continue
+                val tr = Color.red(tc)
+                val tg = Color.green(tc)
+                val tb = Color.blue(tc)
+                val mx = max(tr, max(tg, tb))
+                val mn = min(tr, min(tg, tb))
+                if (mx > 40) {
+                    veilSatSum += (mx - mn).toFloat() / mx
+                    veilCnt++
+                }
+                val tG = (abs(targetLum[row + x + 1] - targetLum[row + x - 1]) +
+                    abs(targetLum[yD + x] - targetLum[yU + x])) * 0.5f
+                if (targetLum[idx] > targetSkinLum + 26f && tG in 11f..92f) {
+                    sequinCount++
+                }
+            }
+        }
+        val avgVeilSat = if (veilCnt > 0) veilSatSum / veilCnt else 0f
+        val hasSheerVeil = (sequinCount >= 5 && avgVeilSat > 0.30f) || (sequinCount >= 10 && avgVeilSat > 0.24f)
+        if (hasSheerVeil) {
+            for (y in 1 until h - 1) {
+                val row = y * w
+                val yU = (y - 1) * w
+                val yD = (y + 1) * w
+                for (x in 1 until w - 1) {
+                    val idx = row + x
+                    if (rNormGrid[idx] >= 0.99f) continue
+                    val pc = patchPixels[idx]
+                    val pA = Color.alpha(pc)
+                    if (pA < 10) continue
+                    val tc = targetPixels[idx]
+                    if (Color.alpha(tc) < 120) continue
+                    val pr = Color.red(pc).toFloat()
+                    val pg = Color.green(pc).toFloat()
+                    val pb = Color.blue(pc).toFloat()
+                    val tr = Color.red(tc).toFloat()
+                    val tg = Color.green(tc).toFloat()
+                    val tb = Color.blue(tc).toFloat()
+                    val tG = (abs(targetLum[row + x + 1] - targetLum[row + x - 1]) +
+                        abs(targetLum[yD + x] - targetLum[yU + x])) * 0.5f
+                    val isSequinSparkle = targetLum[idx] > targetSkinLum + 22f && tG > 9.5f
+                    val glaze = if (isSequinSparkle) {
+                        ((targetLum[idx] - (targetSkinLum + 16f)) / 42f).coerceIn(0.45f, 0.88f)
+                    } else {
+                        0.22f
+                    }
+                    val nr = (pr + (tr - pr) * glaze).toInt().coerceIn(0, 255)
+                    val ng = (pg + (tg - pg) * glaze).toInt().coerceIn(0, 255)
+                    val nb = (pb + (tb - pb) * glaze).toInt().coerceIn(0, 255)
+                    patchPixels[idx] = Color.argb(pA, nr, ng, nb)
+                    patchLum[idx] = 0.299f * nr + 0.587f * ng + 0.114f * nb
+                }
+            }
+        }
+
         // Layer 3 foreground occlusion mask (0..1 -> higher means reveal original target foreground ON TOP)
         val occlusionMask = if (preserveTargetLayers || preserveHighContrastOcclusions) {
             detectForegroundOcclusionMask(
@@ -337,8 +410,8 @@ object FaceSwapEdgeBlendShader {
             val yUp = if (y > 0) (y - 1) * w else row
             val yDown = if (y < h - 1) (y + 1) * w else row
             val vPos = y * hInv
-            // Forehead top blend weight: soft above brow ridge, zero across mid-cheeks & jaw
-            val foreBlendW = ((effectiveForeCut + 0.16f - vPos) / 0.18f).coerceIn(0f, 1f).let {
+            // Forehead top blend weight: keep eyebrows 100% opaque below effectiveForeCut, fade only at/above brow cut
+            val foreBlendW = ((effectiveForeCut + 0.03f - vPos) / 0.09f).coerceIn(0f, 1f).let {
                 it * it * (3f - 2f * it)
             }
             // Lower-jaw protection: keep chin & bottom jawline crisp so profile face sits ON target
@@ -371,8 +444,8 @@ object FaceSwapEdgeBlendShader {
                 val earBlendW = earSideReach * earVertSpan * clampedSideYaw
 
                 val localCore = (baseCore -
-                    foreBlendW * (0.08f + featherNorm * 0.14f) -
-                    earBlendW * (0.06f + featherNorm * 0.14f)).coerceIn(0.56f, 0.94f)
+                    foreBlendW * (0.04f + featherNorm * 0.08f) -
+                    earBlendW * (0.06f + featherNorm * 0.14f)).coerceIn(0.60f, 0.94f)
 
                 val tc = targetPixels[idx]
                 val tcAlpha = Color.alpha(tc)
@@ -572,6 +645,7 @@ object FaceSwapEdgeBlendShader {
                 val dRightEye = hypot(((uSigned - 0.19f) / 0.16f).toDouble(), ((v - (foreCut + 0.14f)) / 0.11f).toDouble()).toFloat()
                 val dLeftBrow = hypot(((uSigned + 0.21f) / 0.12f).toDouble(), ((v - (foreCut + 0.03f)) / 0.06f).toDouble()).toFloat()
                 val dRightBrow = hypot(((uSigned - 0.21f) / 0.12f).toDouble(), ((v - (foreCut + 0.03f)) / 0.06f).toDouble()).toFloat()
+                val dLip = hypot((uSigned / 0.22f).toDouble(), ((v - 0.74f) / 0.10f).toDouble()).toFloat()
                 val coreDist = min(min(dNoseMouth, min(dLeftEye, dRightEye)), min(dLeftBrow, dRightBrow))
                 val coreShield = if (coreDist <= 0.88f) {
                     1f
@@ -582,12 +656,44 @@ object FaceSwapEdgeBlendShader {
                     0f
                 }
 
-                // Keep lower face / jaw / chin clear so the natural unstretched donor face sits ON target
-                val lowerClear = v > (foreCut + 0.24f) && coreDist < 1.32f
-                if (coreShield >= 0.96f || lowerClear) continue
+                val tR = Color.red(tc)
+                val tG = Color.green(tc)
+                val tB = Color.blue(tc)
+                val tLum = targetLum[idx]
+                val maxC = max(tR, max(tG, tB))
+                val minC = min(tR, min(tG, tB))
+                val tSat = if (maxC > 0) (maxC - minC).toFloat() / maxC else 0f
+                val colorDist = abs(tR - targetSkinR) + abs(tG - targetSkinG) + abs(tB - targetSkinB)
+                val xL = if (x > 0) x - 1 else x
+                val xR = if (x < w - 1) x + 1 else x
+                val tGrad = (abs(targetLum[row + xR] - targetLum[row + xL]) +
+                    abs(targetLum[yDown + x] - targetLum[yUp + x])) * 0.5f
 
-                var reveal = 0f
-                var revealIsAccessory = false
+                // Lower-face Nath / nose-ring & cheek-chain detector (protecting eyes, brows, and natural lips)
+                var nathReveal = 0f
+                val inNathZone = preserveHighContrastOcclusions &&
+                    v in (foreCut + 0.18f)..0.96f &&
+                    r <= 1.04f &&
+                    dLeftEye > 1.15f &&
+                    dRightEye > 1.15f &&
+                    dLeftBrow > 1.15f &&
+                    dRightBrow > 1.15f
+                if (inNathZone) {
+                    val isBrightPearl = tLum > max(184f, targetSkinLum + 24f) && (tGrad > 7.5f || tSat < 0.24f) && colorDist > 24f && (dLip > 1.05f || tLum > targetSkinLum + 32f)
+                    val isGoldNath = tR > targetSkinR * 0.80f && (tR - tB) > 30f && colorDist > 30f && tLum > 78f && (tGrad > 10.5f || (tSat > 0.34f && tLum > targetSkinLum * 0.84f)) && (dLip > 1.08f || tGrad > 14f)
+                    val isGemDrop = tSat > 0.44f && colorDist > 48f && tGrad > 8f && dLip > 1.18f
+                    val isFiligreeArc = tGrad > 14f && colorDist > 38f && tLum > targetSkinLum * 0.78f && dLip > 1.12f
+                    if (isBrightPearl || isGoldNath || isGemDrop || isFiligreeArc) {
+                        nathReveal = max(tGrad / 22f, colorDist / 60f).coerceIn(0.74f, 1f)
+                    }
+                }
+
+                // Keep lower face / jaw / chin clear unless genuine Nath / cheek jewelry sits there
+                val lowerClear = v > (foreCut + 0.24f) && coreDist < 1.32f
+                if ((coreShield >= 0.96f || lowerClear) && nathReveal <= 0.04f) continue
+
+                var reveal = nathReveal
+                var revealIsAccessory = nathReveal > 0.04f
 
                 // 1) Automatic Forehead / Hairline top layer softly fading above donor eyebrows
                 if (preserveTargetLayers) {
@@ -600,20 +706,6 @@ object FaceSwapEdgeBlendShader {
 
                 val inGlabellaOrnament = v < (foreCut + 0.12f) && uAbs < 0.16f
                 if (preserveHighContrastOcclusions && (coreShield < 0.45f || inGlabellaOrnament)) {
-                    val tR = Color.red(tc)
-                    val tG = Color.green(tc)
-                    val tB = Color.blue(tc)
-                    val tLum = targetLum[idx]
-                    val maxC = max(tR, max(tG, tB))
-                    val minC = min(tR, min(tG, tB))
-                    val tSat = if (maxC > 0) (maxC - minC).toFloat() / maxC else 0f
-                    val colorDist = abs(tR - targetSkinR) + abs(tG - targetSkinG) + abs(tB - targetSkinB)
-
-                    val xL = if (x > 0) x - 1 else x
-                    val xR = if (x < w - 1) x + 1 else x
-                    val tGrad = (abs(targetLum[row + xR] - targetLum[row + xL]) +
-                        abs(targetLum[yDown + x] - targetLum[yUp + x])) * 0.5f
-
                     // 2a) Forehead/crown/glabella jewelry (maang tikka, bindi, matha patti, crown/veil, glasses rims)
                     val inUpperZone = v < (foreCut + 0.08f) && uAbs < 0.88f
                     if (inUpperZone || inGlabellaOrnament || (r > 0.86f && v < 0.45f)) {

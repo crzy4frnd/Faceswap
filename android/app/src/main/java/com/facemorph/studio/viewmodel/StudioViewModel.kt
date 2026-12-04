@@ -523,8 +523,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch(Dispatchers.IO) {
             applyTargetBitmap(bmp)
             withContext(Dispatchers.Main) {
-                val count = segmentedTargetLayers?.summary?.totalLayerCount ?: 2
-                showToast("Scanned faces & $count non-destructive layers")
+                if (detectedFaces.isNotEmpty()) {
+                    val count = segmentedTargetLayers?.summary?.totalLayerCount ?: 2
+                    showToast("Scanned faces & $count non-destructive layers")
+                }
             }
         }
     }
@@ -836,6 +838,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val resetBase = _adjustments.copy(manualSkinPatch = null, hiddenLayerIds = emptySet())
             _adjustments = resetBase
             perFaceAdjustments = if (firstFace != null) mapOf(firstFace.id to resetBase) else emptyMap()
+            if (faces.isEmpty()) {
+                showToast("No face detected — try a closer portrait")
+            }
         }
     }
 

@@ -340,6 +340,25 @@ object MlKitLayerSegmentationEngine {
                 rightBrowRotPts.map { it.second }.average().toFloat()
             } else -eyeDist * 0.24f
 
+            // Lip & nostril geometry in head-rotated space so Nath/nose-ring extraction never touches natural lips or nostrils
+            val allLipRotPts = (face.upperLipContour + face.lowerLipContour).map { toHeadRot(it.x, it.y) }
+            val (lipCenterRotX, lipCenterRotY) = if (allLipRotPts.isNotEmpty()) {
+                (allLipRotPts.map { it.first }.average().toFloat()) to (allLipRotPts.map { it.second }.average().toFloat())
+            } else {
+                toHeadRot(lm.lips.x, lm.lips.y)
+            }
+            val lipHalfWRot = if (allLipRotPts.size >= 4) {
+                val minX = allLipRotPts.minOf { it.first }
+                val maxX = allLipRotPts.maxOf { it.first }
+                max(eyeDist * 0.30f, (maxX - minX) * 0.56f)
+            } else eyeDist * 0.42f
+            val lipHalfHRot = if (allLipRotPts.size >= 4) {
+                val minY = allLipRotPts.minOf { it.second }
+                val maxY = allLipRotPts.maxOf { it.second }
+                max(eyeDist * 0.14f, (maxY - minY) * 0.62f)
+            } else eyeDist * 0.18f
+            val (_, noseBaseRotY) = toHeadRot(lm.nose.x, lm.nose.y)
+
             val roiTotal = rw * rh
             val roiLum = FloatArray(roiTotal)
             val roiPersonConf = FloatArray(roiTotal)
@@ -410,6 +429,7 @@ object MlKitLayerSegmentationEngine {
             val hairRefR = if (hasHairSample) hairSumR.toFloat() / hairSampleCount else 32f
             val hairRefG = if (hasHairSample) hairSumG.toFloat() / hairSampleCount else 28f
             val hairRefB = if (hasHairSample) hairSumB.toFloat() / hairSampleCount else 26f
+            val hairRefLum = 0.299f * hairRefR + 0.587f * hairRefG + 0.114f * hairRefB
 
             val darkHairCutoff = min(94f, skinLum * 0.65f + thresholdBias * 0.35f)
             val brightJewelCutoff = max(182f, skinLum + 20f - thresholdBias * 0.3f)
@@ -482,6 +502,15 @@ object MlKitLayerSegmentationEngine {
                     val dLeftBrow = hypot(((rotX - lbCx) / browRx).toDouble(), ((rotY - lbCy) / browRy).toDouble()).toFloat()
                     val dRightBrow = hypot(((rotX - rbCx) / browRx).toDouble(), ((rotY - rbCy) / browRy).toDouble()).toFloat()
 
+                    val dLip = hypot(
+                        ((rotX - lipCenterRotX) / lipHalfWRot).toDouble(),
+                        ((rotY - lipCenterRotY) / lipHalfHRot).toDouble()
+                    ).toFloat()
+                    val dNostril = hypot(
+                        ((abs(rotX - noseRotX) - eyeDist * 0.12f).coerceAtLeast(0f) / max(6f, eyeDist * 0.12f)).toDouble(),
+                        ((rotY - (noseBaseRotY + eyeDist * 0.02f)) / max(6f, eyeDist * 0.12f)).toDouble()
+                    ).toFloat()
+
                     val coreDist = min(min(dNoseLip, min(dLeftEye, dRightEye)), min(dLeftBrow, dRightBrow))
                     val coreShield = if (coreDist <= 0.88f) {
                         1f
@@ -492,20 +521,67 @@ object MlKitLayerSegmentationEngine {
                         0f
                     }
 
-                    // Do NOT lock bottom jaw / chin / lower cheeks onto the donor face unless foreign object crosses rim:
-                    // keep lower-face clear so donor profile face sits naturally ON target without target jaw/brows bleeding through.
-                    val lowerFaceClearZone = rotY > eyeDist * 0.16f && coreDist < 1.32f
-                    if (coreShield >= 0.96f || lowerFaceClearZone) {
-                        continue
-                    }
-
                     val maxC = max(r, max(g, b))
                     val minC = min(r, min(g, b))
                     val sat = if (maxC > 0) (maxC - minC).toFloat() / maxC else 0f
                     val colorDist = abs(r - skinR) + abs(g - skinG) + abs(b - skinB)
 
+                    // Scan lower face / nostril / cheek / jaw ONLY for connected Nath nose-rings, cheek chains, pearls & gem drops
+                    // (strictly protects eyes, eyebrows, nostrils, and natural pink/red lips from being pulled into foreground).
+                    val inNathZone = autoMaskAccessories &&
+                        rotY in (eyeDist * 0.08f)..(eyeDist * 1.48f) &&
+                        rVal <= 1.12f &&
+                        dLeftEye > 1.15f &&
+                        dRightEye > 1.15f &&
+                        dLeftBrow > 1.15f &&
+                        dRightBrow > 1.15f
+
+                    var nathReveal = 0f
+                    if (inNathZone) {
+                        val isBrightPearl = tLum > max(184f, skinLum + 24f) &&
+                            (tGrad > 7.5f || sat < 0.24f) &&
+                            colorDist > 24f &&
+                            (dLip > 1.05f || tLum > skinLum + 32f)
+                        val isMetallicNathGold = r > skinR * 0.80f &&
+                            (r - b) > 30f &&
+                            colorDist > 30f &&
+                            tLum > 78f &&
+                            (tGrad > 10.5f || (sat > 0.34f && tLum > skinLum * 0.84f)) &&
+                            (dLip > 1.08f || tGrad > 14f || tLum > skinLum + 16f)
+                        val isNathGemDrop = sat > 0.44f &&
+                            colorDist > 48f &&
+                            tGrad > 8f &&
+                            dLip > 1.18f &&
+                            dNostril > 1.15f
+                        val isFiligreeNathArc = tGrad > 14f &&
+                            colorDist > 38f &&
+                            tLum > skinLum * 0.78f &&
+                            dLip > 1.10f &&
+                            dNostril > 1.15f
+
+                        if (isBrightPearl || isMetallicNathGold || isNathGemDrop || isFiligreeNathArc) {
+                            nathReveal = when {
+                                isBrightPearl -> ((tLum - (skinLum + 14f)) / 30f).coerceIn(0.76f, 1f)
+                                isMetallicNathGold -> (max(tGrad / 22f, colorDist / 60f)).coerceIn(0.76f, 1f)
+                                isNathGemDrop -> (colorDist / 64f).coerceIn(0.78f, 1f)
+                                else -> (tGrad / 24f).coerceIn(0.72f, 0.96f)
+                            }
+                        }
+                    }
+
+                    // Do NOT lock bottom jaw / chin / lower cheeks onto the donor face unless genuine Nath/cheek jewelry sits there
+                    val lowerFaceClearZone = rotY > eyeDist * 0.16f && coreDist < 1.32f
+                    if ((coreShield >= 0.96f || lowerFaceClearZone) && nathReveal <= 0.04f) {
+                        continue
+                    }
+
                     var reveal = 0f
                     var cat = CAT_NONE
+
+                    if (nathReveal > 0.04f) {
+                        reveal = nathReveal
+                        cat = CAT_ACCESSORY
+                    }
 
                     val aiAccConf = if (aiFaceMasks != null) {
                         sampleBilinearArray(aiFaceMasks.accessories, aiFaceMasks.width, aiFaceMasks.height, rx0 + lx, ry0 + ly, w, h)
@@ -517,7 +593,7 @@ object MlKitLayerSegmentationEngine {
                     // PRIORITY 1: Forehead/crown/glabella jewelry & ornaments (maang tikka, bindi, matha patti, crown/veil, glasses rims)
                     // Glabella center (uAbs < 0.18f) stays open so ornaments between/above brows always render ON TOP.
                     val inGlabellaOrnament = rotY < (eyeDist * 0.04f) && uAbs < 0.18f
-                    if (autoMaskAccessories && (coreShield < 0.50f || inGlabellaOrnament) && rVal <= 1.16f) {
+                    if (cat == CAT_NONE && autoMaskAccessories && (coreShield < 0.50f || inGlabellaOrnament) && rVal <= 1.16f) {
                         val inUpperForeZone = rotY < (archedCutRotY + eyeDist * 0.18f) && uAbs < 0.92f
                         val inOuterTempleRim = rVal > 0.86f && rotY < eyeDist * 0.14f
                         val isRealAiAccessory = aiAccConf > 0.62f && (inUpperForeZone || inGlabellaOrnament) && colorDist > 36f
@@ -550,7 +626,7 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 2: Hair (strictly above eyebrow peaks at crown, plus ear-side temple hair — NEVER eyebrows!)
+                    // PRIORITY 2: Hair (strictly above eyebrow peaks at crown, plus ear-side temple hair — suppresses background halo!)
                     if (cat == CAT_NONE && autoMaskHair && coreShield < 0.28f) {
                         val isEarSidePixel = earSideSign != 0f && (rotX * earSideSign) > eyeDist * 0.34f
                         val isFrontProfileRim = earSideSign != 0f && (rotX * earSideSign) < -eyeDist * 0.12f
@@ -561,8 +637,10 @@ object MlKitLayerSegmentationEngine {
                             else -> rotY < eyeDist * 0.28f && (uAbs > 0.78f || rVal > 0.86f)
                         }
                         val inUpperOrTempleHair = inUpperHair || inSideTempleHair
-                        val passHairPerson = pConf > 0.08f || rVal <= 1.00f || aiHairConf > 0.48f
-                        if (inUpperOrTempleHair && passHairPerson) {
+                        val passHairPerson = pConf > 0.12f || rVal <= 0.98f || aiHairConf > 0.50f
+                        // Reject bright background fringe bleeding through wispy curly hair at perimeter
+                        val isBrightBgHalo = rVal > 0.84f && tLum > 192f && pConf < 0.44f && aiHairConf < 0.56f
+                        if (inUpperOrTempleHair && passHairPerson && !isBrightBgHalo) {
                             val hairDist = if (hasHairSample) {
                                 abs(r - hairRefR) + abs(g - hairRefG) + abs(b - hairRefB)
                             } else 999f
@@ -571,9 +649,10 @@ object MlKitLayerSegmentationEngine {
                             val matchesTargetHair = hasHairSample &&
                                 hairDist < 78f &&
                                 hairDist < colorDist * 0.88f &&
-                                colorDist > 26f
+                                colorDist > 26f &&
+                                !(tLum > 196f && sat < 0.18f && hairRefLum > 180f)
                             val isColoredOrLitHair = colorDist > 40f &&
-                                (tLum < skinLum - 14f || tLum > skinLum + 24f) &&
+                                (tLum < skinLum - 14f || (tLum > skinLum + 24f && tLum < 208f)) &&
                                 (rotY < colBrowCeiling - eyeDist * 0.03f || rVal > 0.86f) &&
                                 sat < 0.58f &&
                                 (tLum < skinLum - 16f || tGrad > 8f || rVal > 0.88f)
@@ -603,9 +682,9 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 4: Softly feathered Forehead skin strictly above eyebrow peaks
+                    // PRIORITY 4: Softly feathered Forehead skin / hijab cap strictly above eyebrow peaks
                     val inForeheadSpan = rVal <= 1.08f || (uAbs < 0.92f && rotY > foreCutRotY - bh * 0.42f)
-                    val passForePerson = pConf > 0.08f || rVal <= 0.98f
+                    val passForePerson = pConf > 0.10f || rVal <= 0.98f
                     if (cat == CAT_NONE && inForeheadSpan && rotY < archedCutRotY && passForePerson) {
                         val ft = ((archedCutRotY - rotY) / fadeBandY).coerceIn(0f, 1f)
                         val smoothFt = ft * ft * (3f - 2f * ft)
@@ -824,19 +903,33 @@ object MlKitLayerSegmentationEngine {
                 }
             }
 
-            fun buildCutoutBitmap(pixelIndices: IntArray): Bitmap {
+            fun buildCutoutBitmap(pixelIndices: IntArray): Pair<Bitmap, RectF> {
                 val bmpOut = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
                     setHasAlpha(true)
                 }
+                var minX = w.toFloat()
+                var minY = h.toFloat()
+                var maxX = 0f
+                var maxY = 0f
                 for (roiIdx in pixelIndices) {
                     val a = (roiAlpha[roiIdx] * 255f).toInt().coerceIn(0, 255)
                     if (a > 6) {
                         val lx = roiIdx % rw
                         val ly = roiIdx / rw
-                        val imgIdx = (ry0 + ly) * w + rx0 + lx
+                        val imgX = rx0 + lx
+                        val imgY = ry0 + ly
+                        if (imgX < minX) minX = imgX.toFloat()
+                        if (imgY < minY) minY = imgY.toFloat()
+                        if (imgX + 1f > maxX) maxX = imgX + 1f
+                        if (imgY + 1f > maxY) maxY = imgY + 1f
+                        val imgIdx = imgY * w + imgX
                         val sc = srcPixels[imgIdx]
                         scratchLayerPixels[imgIdx] = Color.argb(a, Color.red(sc), Color.green(sc), Color.blue(sc))
                     }
+                }
+                if (maxX <= minX) {
+                    minX = 0f; maxX = w.toFloat()
+                    minY = 0f; maxY = h.toFloat()
                 }
                 bmpOut.setPixels(scratchLayerPixels, 0, w, 0, 0, w, h)
                 for (roiIdx in pixelIndices) {
@@ -844,7 +937,7 @@ object MlKitLayerSegmentationEngine {
                     val ly = roiIdx / rw
                     scratchLayerPixels[(ry0 + ly) * w + rx0 + lx] = 0
                 }
-                return bmpOut
+                return bmpOut to RectF(minX, minY, maxX, maxY)
             }
 
             val safeDenom = max(1, faceAreaPixels)
@@ -854,6 +947,7 @@ object MlKitLayerSegmentationEngine {
                 hasForeheadLayer = true
                 val fhArr = foreheadPixels.toIntArray()
                 val covPct = ((fhArr.size * 100f) / safeDenom).toInt().coerceIn(1, 100)
+                val (fhBmp, fhRect) = buildCutoutBitmap(fhArr)
                 objectLayers.add(
                     CutoutObjectLayer(
                         id = "layer-f$faceIndex-forehead",
@@ -862,7 +956,13 @@ object MlKitLayerSegmentationEngine {
                         zOrder = 10,
                         coveragePct = covPct,
                         pixelCount = fhArr.size,
-                        bitmap = buildCutoutBitmap(fhArr)
+                        bitmap = fhBmp,
+                        boundsLeft = fhRect.left,
+                        boundsTop = fhRect.top,
+                        boundsRight = fhRect.right,
+                        boundsBottom = fhRect.bottom,
+                        pivotX = fhRect.centerX(),
+                        pivotY = fhRect.centerY()
                     )
                 )
             }
@@ -953,7 +1053,7 @@ object MlKitLayerSegmentationEngine {
                         when {
                             cyNorm < 0.48f && cxNorm in 0.30f..0.70f -> "${prefix}Tikka/Crown"
                             cyNorm < 0.48f -> "${prefix}Crown/Veil"
-                            else -> "${prefix}Jewelry${if (count > 1) " #$count" else ""}"
+                            else -> "${prefix}Nath/Jewel${if (count > 1) " #$count" else ""}"
                         }
                     }
                     else -> {
@@ -963,6 +1063,7 @@ object MlKitLayerSegmentationEngine {
                 }
 
                 val covPct = ((cl.pixels.size * 100f) / safeDenom).toInt().coerceIn(1, 100)
+                val (objBmp, objRect) = buildCutoutBitmap(cl.pixels)
                 objectLayers.add(
                     CutoutObjectLayer(
                         id = "layer-f$faceIndex-${kind.name.lowercase()}-$count",
@@ -971,7 +1072,13 @@ object MlKitLayerSegmentationEngine {
                         zOrder = zBase + count,
                         coveragePct = covPct,
                         pixelCount = cl.pixels.size,
-                        bitmap = buildCutoutBitmap(cl.pixels)
+                        bitmap = objBmp,
+                        boundsLeft = objRect.left,
+                        boundsTop = objRect.top,
+                        boundsRight = objRect.right,
+                        boundsBottom = objRect.bottom,
+                        pivotX = objRect.centerX(),
+                        pivotY = objRect.centerY()
                     )
                 )
             }

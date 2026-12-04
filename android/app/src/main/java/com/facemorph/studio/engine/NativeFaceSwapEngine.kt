@@ -13,6 +13,7 @@ import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import com.facemorph.studio.model.CutoutObjectLayer
 import com.facemorph.studio.model.DetectedFaceData
 import com.facemorph.studio.model.FaceAdjustments
 import com.facemorph.studio.model.FaceAngleMatchResult
@@ -50,6 +51,7 @@ object NativeFaceSwapEngine {
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .setMinFaceSize(0.03f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -236,123 +238,152 @@ object NativeFaceSwapEngine {
         mouthYRatio = 0.74f
     )
 
-    suspend fun detectFaces(bitmap: Bitmap, defaultProfileId: String? = null): List<DetectedFaceData> {
+    private suspend fun detectRawFaces(bitmap: Bitmap): List<com.google.mlkit.vision.face.Face> {
         return suspendCancellableCoroutine { cont ->
             try {
                 val image = InputImage.fromBitmap(bitmap, 0)
                 detector.process(image)
                     .addOnSuccessListener { faces ->
-                        if (faces.isNotEmpty()) {
-                            val mapped = faces.mapIndexed { idx, f ->
-                                val b = f.boundingBox
-                                val fw = max(40f, b.width().toFloat())
-                                val fh = max(40f, b.height().toFloat())
-                                val cx = b.centerX().toFloat()
-                                val cy = b.centerY().toFloat()
-
-                                val rawLe = f.getLandmark(FaceLandmark.LEFT_EYE)?.position
-                                val rawRe = f.getLandmark(FaceLandmark.RIGHT_EYE)?.position
-                                val (viewerLe, viewerRe) = orderViewerEyes(rawLe, rawRe)
-                                val nosePos = f.getLandmark(FaceLandmark.NOSE_BASE)?.position
-                                val mouthPos = f.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position
-
-                                val lm = FaceLandmarksData(
-                                    forehead = Point2D(cx, b.top + fh * 0.16f),
-                                    leftEye = viewerLe?.let { Point2D(it.x, it.y) }
-                                        ?: Point2D(cx - fw * 0.21f, cy - fh * 0.10f),
-                                    rightEye = viewerRe?.let { Point2D(it.x, it.y) }
-                                        ?: Point2D(cx + fw * 0.21f, cy - fh * 0.10f),
-                                    nose = nosePos?.let { Point2D(it.x, it.y) }
-                                        ?: Point2D(cx, cy + fh * 0.05f),
-                                    lips = mouthPos?.let { Point2D(it.x, it.y - fh * 0.05f) }
-                                        ?: Point2D(cx, cy + fh * 0.24f),
-                                    chin = Point2D(cx, b.bottom - fh * 0.04f)
-                                )
-                                val contourPts = f.getContour(FaceContour.FACE)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val lbPts = f.getContour(FaceContour.LEFT_EYEBROW_TOP)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val rbPts = f.getContour(FaceContour.RIGHT_EYEBROW_TOP)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val ulTopPts = f.getContour(FaceContour.UPPER_LIP_TOP)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val llBotPts = f.getContour(FaceContour.LOWER_LIP_BOTTOM)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val ulBotPts = f.getContour(FaceContour.UPPER_LIP_BOTTOM)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val llTopPts = f.getContour(FaceContour.LOWER_LIP_TOP)?.points?.map { Point2D(it.x, it.y) } ?: emptyList()
-                                val innerMouthPts = if (ulBotPts.isNotEmpty() && llTopPts.isNotEmpty()) {
-                                    ulBotPts + llTopPts.reversed()
-                                } else emptyList()
-                                val roll = if (viewerLe != null && viewerRe != null) {
-                                    Math.toDegrees(
-                                        atan2(
-                                            (viewerRe.y - viewerLe.y).toDouble(),
-                                            (viewerRe.x - viewerLe.x).toDouble()
-                                        )
-                                    ).toFloat()
-                                } else {
-                                    (-f.headEulerAngleZ).coerceIn(-45f, 45f)
-                                }
-                                DetectedFaceData(
-                                    id = "face-$idx",
-                                    boxLeft = b.left.toFloat(),
-                                    boxTop = b.top.toFloat(),
-                                    boxRight = b.right.toFloat(),
-                                    boxBottom = b.bottom.toFloat(),
-                                    landmarks = lm,
-                                    originalLandmarks = lm,
-                                    assignedProfileId = defaultProfileId,
-                                    enabled = true,
-                                    strength = 100,
-                                    smileScore = f.smilingProbability ?: 0.5f,
-                                    yawDeg = f.headEulerAngleY.coerceIn(-65f, 65f),
-                                    pitchDeg = f.headEulerAngleX.coerceIn(-45f, 45f),
-                                    rollDeg = roll.coerceIn(-45f, 45f),
-                                    faceContour = contourPts,
-                                    leftBrowTop = lbPts,
-                                    rightBrowTop = rbPts,
-                                    upperLipContour = ulTopPts,
-                                    lowerLipContour = llBotPts,
-                                    innerMouthContour = innerMouthPts
-                                )
-                            }
-                            if (cont.isActive) cont.resume(mapped)
-                        } else {
-                            if (cont.isActive) cont.resume(fallbackCenterFace(bitmap, defaultProfileId))
-                        }
+                        if (cont.isActive) cont.resume(faces)
                     }
                     .addOnFailureListener {
-                        if (cont.isActive) cont.resume(fallbackCenterFace(bitmap, defaultProfileId))
+                        if (cont.isActive) cont.resume(emptyList())
                     }
             } catch (_: Exception) {
-                if (cont.isActive) cont.resume(fallbackCenterFace(bitmap, defaultProfileId))
+                if (cont.isActive) cont.resume(emptyList())
             }
         }
     }
 
-    private fun fallbackCenterFace(bitmap: Bitmap, profileId: String?): List<DetectedFaceData> {
-        val w = bitmap.width.toFloat()
-        val h = bitmap.height.toFloat()
-        val fw = w * 0.34f
-        val fh = fw * 1.25f
-        val cx = w * 0.5f
-        val cy = h * 0.32f
+    private fun mapMlKitFace(
+        f: com.google.mlkit.vision.face.Face,
+        idx: Int,
+        defaultProfileId: String?,
+        offsetX: Float,
+        offsetY: Float,
+        invScale: Float
+    ): DetectedFaceData {
+        fun mapX(x: Float) = offsetX + x * invScale
+        fun mapY(y: Float) = offsetY + y * invScale
+        fun mapPt(p: PointF) = Point2D(mapX(p.x), mapY(p.y))
+
+        val b = f.boundingBox
+        val bLeft = mapX(b.left.toFloat())
+        val bTop = mapY(b.top.toFloat())
+        val bRight = mapX(b.right.toFloat())
+        val bBottom = mapY(b.bottom.toFloat())
+        val fw = max(32f, bRight - bLeft)
+        val fh = max(32f, bBottom - bTop)
+        val cx = (bLeft + bRight) * 0.5f
+        val cy = (bTop + bBottom) * 0.5f
+
+        val rawLe = f.getLandmark(FaceLandmark.LEFT_EYE)?.position?.let { PointF(mapX(it.x), mapY(it.y)) }
+        val rawRe = f.getLandmark(FaceLandmark.RIGHT_EYE)?.position?.let { PointF(mapX(it.x), mapY(it.y)) }
+        val (viewerLe, viewerRe) = orderViewerEyes(rawLe, rawRe)
+        val nosePos = f.getLandmark(FaceLandmark.NOSE_BASE)?.position?.let { mapPt(it) }
+        val mouthPos = f.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position?.let { mapPt(it) }
+
         val lm = FaceLandmarksData(
-            forehead = Point2D(cx, cy - fh * 0.34f),
-            leftEye = Point2D(cx - fw * 0.20f, cy - fh * 0.10f),
-            rightEye = Point2D(cx + fw * 0.20f, cy - fh * 0.10f),
-            nose = Point2D(cx, cy + fh * 0.05f),
-            lips = Point2D(cx, cy + fh * 0.23f),
-            chin = Point2D(cx, cy + fh * 0.44f)
+            forehead = Point2D(cx, bTop + fh * 0.16f),
+            leftEye = viewerLe?.let { Point2D(it.x, it.y) }
+                ?: Point2D(cx - fw * 0.21f, cy - fh * 0.10f),
+            rightEye = viewerRe?.let { Point2D(it.x, it.y) }
+                ?: Point2D(cx + fw * 0.21f, cy - fh * 0.10f),
+            nose = nosePos ?: Point2D(cx, cy + fh * 0.05f),
+            lips = mouthPos?.let { Point2D(it.x, it.y - fh * 0.05f) }
+                ?: Point2D(cx, cy + fh * 0.24f),
+            chin = Point2D(cx, bBottom - fh * 0.04f)
         )
-        return listOf(
-            DetectedFaceData(
-                id = "face-0",
-                boxLeft = cx - fw / 2f,
-                boxTop = cy - fh / 2f,
-                boxRight = cx + fw / 2f,
-                boxBottom = cy + fh / 2f,
-                landmarks = lm,
-                originalLandmarks = lm,
-                assignedProfileId = profileId,
-                strength = 100
+        val contourPts = f.getContour(FaceContour.FACE)?.points?.map { mapPt(it) } ?: emptyList()
+        val lbPts = f.getContour(FaceContour.LEFT_EYEBROW_TOP)?.points?.map { mapPt(it) } ?: emptyList()
+        val rbPts = f.getContour(FaceContour.RIGHT_EYEBROW_TOP)?.points?.map { mapPt(it) } ?: emptyList()
+        val ulTopPts = f.getContour(FaceContour.UPPER_LIP_TOP)?.points?.map { mapPt(it) } ?: emptyList()
+        val llBotPts = f.getContour(FaceContour.LOWER_LIP_BOTTOM)?.points?.map { mapPt(it) } ?: emptyList()
+        val ulBotPts = f.getContour(FaceContour.UPPER_LIP_BOTTOM)?.points?.map { mapPt(it) } ?: emptyList()
+        val llTopPts = f.getContour(FaceContour.LOWER_LIP_TOP)?.points?.map { mapPt(it) } ?: emptyList()
+        val innerMouthPts = if (ulBotPts.isNotEmpty() && llTopPts.isNotEmpty()) {
+            ulBotPts + llTopPts.reversed()
+        } else emptyList()
+        val roll = if (viewerLe != null && viewerRe != null) {
+            Math.toDegrees(
+                atan2(
+                    (viewerRe.y - viewerLe.y).toDouble(),
+                    (viewerRe.x - viewerLe.x).toDouble()
+                )
+            ).toFloat()
+        } else {
+            (-f.headEulerAngleZ).coerceIn(-45f, 45f)
+        }
+        return DetectedFaceData(
+            id = "face-$idx",
+            boxLeft = bLeft,
+            boxTop = bTop,
+            boxRight = bRight,
+            boxBottom = bBottom,
+            landmarks = lm,
+            originalLandmarks = lm,
+            assignedProfileId = defaultProfileId,
+            enabled = true,
+            strength = 100,
+            smileScore = f.smilingProbability ?: 0.5f,
+            yawDeg = f.headEulerAngleY.coerceIn(-65f, 65f),
+            pitchDeg = f.headEulerAngleX.coerceIn(-45f, 45f),
+            rollDeg = roll.coerceIn(-45f, 45f),
+            faceContour = contourPts,
+            leftBrowTop = lbPts,
+            rightBrowTop = rbPts,
+            upperLipContour = ulTopPts,
+            lowerLipContour = llBotPts,
+            innerMouthContour = innerMouthPts
+        )
+    }
+
+    suspend fun detectFaces(bitmap: Bitmap, defaultProfileId: String? = null): List<DetectedFaceData> {
+        val rawFull = detectRawFaces(bitmap)
+        if (rawFull.isNotEmpty()) {
+            return rawFull.mapIndexed { idx, f ->
+                mapMlKitFace(f, idx, defaultProfileId, 0f, 0f, 1f)
+            }
+        }
+
+        // Zoomed upper-body & portrait ROI retries for full-body portraits (never fabricate fake chest boxes)
+        val bw = bitmap.width
+        val bh = bitmap.height
+        if (bw >= 96 && bh >= 96) {
+            val roiBoxes = listOf(
+                floatArrayOf(0.15f, 0.0f, 0.85f, 0.58f),
+                floatArrayOf(0.0f, 0.0f, 1.0f, 0.52f),
+                floatArrayOf(0.10f, 0.12f, 0.90f, 0.72f)
             )
-        )
+            for (roi in roiBoxes) {
+                val x0 = (bw * roi[0]).toInt().coerceIn(0, bw - 48)
+                val y0 = (bh * roi[1]).toInt().coerceIn(0, bh - 48)
+                val x1 = (bw * roi[2]).toInt().coerceIn(x0 + 48, bw)
+                val y1 = (bh * roi[3]).toInt().coerceIn(y0 + 48, bh)
+                val cw = x1 - x0
+                val ch = y1 - y0
+                val crop = Bitmap.createBitmap(bitmap, x0, y0, cw, ch)
+                val scaleUp = if (cw < 960) min(2.4f, 960f / cw.toFloat()) else 1f
+                val scanBmp = if (scaleUp > 1.05f) {
+                    Bitmap.createScaledBitmap(
+                        crop,
+                        max(48, (cw * scaleUp).roundToInt()),
+                        max(48, (ch * scaleUp).roundToInt()),
+                        true
+                    )
+                } else crop
+                val invScale = cw.toFloat() / max(1, scanBmp.width).toFloat()
+                val found = detectRawFaces(scanBmp)
+                if (scanBmp !== crop) scanBmp.recycle()
+                if (crop !== bitmap) crop.recycle()
+                if (found.isNotEmpty()) {
+                    return found.mapIndexed { idx, f ->
+                        mapMlKitFace(f, idx, defaultProfileId, x0.toFloat(), y0.toFloat(), invScale)
+                    }
+                }
+            }
+        }
+        return emptyList()
     }
 
     fun computeVisualSignature(
@@ -794,12 +825,12 @@ object NativeFaceSwapEngine {
                 val g = Color.green(c)
                 val b = Color.blue(c)
                 val lum = 0.299f * r + 0.587f * g + 0.114f * b
-                if (lum in 45f..242f) {
+                if (lum in 60f..242f) {
                     fallbackR += r
                     fallbackG += g
                     fallbackB += b
                     fallbackCount++
-                    if (r > 60 && g > 36 && b > 18 && r >= g && (r - b) > 8) {
+                    if (r > 68 && g > 40 && b > 20 && r >= g && (r - b) > 10) {
                         rSum += r
                         gSum += g
                         bSum += b
@@ -1047,13 +1078,13 @@ object NativeFaceSwapEngine {
         applyDefaultRadialMask: Boolean = true,
         isManualSkinReference: Boolean = false,
         brightness: Float = 0f,
-        contrast: Float = 14f,
-        saturation: Float = 6f,
+        contrast: Float = 4f,
+        saturation: Float = 8f,
         warmth: Float = 0f,
         highlights: Float = 0f,
         shadows: Float = 0f,
         hue: Float = 0f,
-        clarity: Float = 32f
+        clarity: Float = 18f
     ): Bitmap {
         val patch = Bitmap.createBitmap(patchW, patchH, Bitmap.Config.ARGB_8888)
         patch.setHasAlpha(true)
@@ -1241,6 +1272,7 @@ object NativeFaceSwapEngine {
                 showBackgroundLayer = adjustments.showBackgroundLayer,
                 showFaceLayer = adjustments.showFaceLayer,
                 showForeLayers = adjustments.showForeLayers,
+                faceLayerZOrder = adjustments.faceLayerZOrder,
                 preserveTargetLayers = adjustments.preserveTargetLayers,
                 showGeometricMesh = adjustments.showGeometricMesh,
                 hiddenLayerIds = adjustments.hiddenLayerIds,
@@ -1478,8 +1510,13 @@ object NativeFaceSwapEngine {
             // Smooth inner target-brow & cheek cavity bed behind swapped core (stops target brows/jaw from ghosting through)
             if (faceAdj.preserveTargetLayers && alpha > 75) {
                 val (sr, sg, sb) = targetSkinRgb ?: autoCheekRgb
+                val (fr, fg, fb) = targetForeheadRgb
+                val br = (fr * 0.58f + sr * 0.42f).toInt().coerceIn(0, 255)
+                val bg = (fg * 0.58f + sg * 0.42f).toInt().coerceIn(0, 255)
+                val bb = (fb * 0.58f + sb * 0.42f).toInt().coerceIn(0, 255)
+
                 val cavityColor = Color.argb(
-                    (alpha * 0.72f).toInt().coerceIn(0, 255),
+                    (alpha * 0.86f).toInt().coerceIn(0, 255),
                     sr.toInt().coerceIn(0, 255),
                     sg.toInt().coerceIn(0, 255),
                     sb.toInt().coerceIn(0, 255)
@@ -1491,15 +1528,15 @@ object NativeFaceSwapEngine {
                     sb.toInt().coerceIn(0, 255)
                 )
                 val cavX = targetEyeMidX * 0.62f + lm.nose.x * 0.38f
-                val cavY = targetEyeMidY * 0.60f + lm.lips.y * 0.40f
-                val cavRx = max(10f, eyeDist * 0.72f * faceAdj.scale)
-                val cavRy = max(12f, abs(lm.lips.y - targetEyeMidY) * 0.76f * faceAdj.scale)
+                val cavY = targetEyeMidY * 0.68f + lm.lips.y * 0.32f
+                val cavRx = max(10f, eyeDist * 0.74f * faceAdj.scale)
+                val cavRy = max(12f, abs(lm.lips.y - targetEyeMidY) * 0.80f * faceAdj.scale)
                 val cavShader = RadialGradient(
                     0f,
                     0f,
                     1f,
                     intArrayOf(cavityColor, cavityColor, cavityTrans),
-                    floatArrayOf(0f, 0.56f, 1f),
+                    floatArrayOf(0f, 0.58f, 1f),
                     Shader.TileMode.CLAMP
                 )
                 val cavPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1511,6 +1548,64 @@ object NativeFaceSwapEngine {
                 swapCanvas.scale(cavRx, cavRy)
                 swapCanvas.drawCircle(0f, 0f, 1f, cavPaint)
                 swapCanvas.restoreToCount(cSave)
+
+                // Dedicated target eyebrow cover ovals clipped strictly at/below brow peak so hijab/tikka above stays untouched
+                val leftBrowRot = face.leftBrowTop.map { toTargetHeadRot(it.x, it.y) }
+                val rightBrowRot = face.rightBrowTop.map { toTargetHeadRot(it.x, it.y) }
+                val allBrowRot = leftBrowRot + rightBrowRot
+                val browClusters = buildList {
+                    if (leftBrowRot.isNotEmpty()) {
+                        add(leftBrowRot)
+                    } else {
+                        val (lx, ly) = toTargetHeadRot(viewerLeft.x, viewerLeft.y)
+                        add(listOf(lx to (ly - eyeDist * 0.25f)))
+                    }
+                    if (rightBrowRot.isNotEmpty()) {
+                        add(rightBrowRot)
+                    } else {
+                        val (rx, ry) = toTargetHeadRot(viewerRight.x, viewerRight.y)
+                        add(listOf(rx to (ry - eyeDist * 0.25f)))
+                    }
+                }
+                val peakBrowRotY = allBrowRot.minOfOrNull { it.second }
+                    ?: (minOf(toTargetHeadRot(viewerLeft.x, viewerLeft.y).second, toTargetHeadRot(viewerRight.x, viewerRight.y).second) - eyeDist * 0.28f)
+                val browCoverColor = Color.argb((alpha * 0.94f).toInt().coerceIn(0, 255), br, bg, bb)
+                val browCoverTrans = Color.argb(0, br, bg, bb)
+
+                val bSave = swapCanvas.save()
+                swapCanvas.translate(targetEyeMidX, targetEyeMidY)
+                swapCanvas.rotate(targetAngleDeg)
+                swapCanvas.clipRect(
+                    -eyeDist * 1.45f,
+                    peakBrowRotY - eyeDist * 0.03f,
+                    eyeDist * 1.45f,
+                    eyeDist * 0.95f
+                )
+                for (cluster in browClusters) {
+                    val minBx = cluster.minOf { it.first }
+                    val maxBx = cluster.maxOf { it.first }
+                    val minBy = cluster.minOf { it.second }
+                    val maxBy = cluster.maxOf { it.second }
+                    val bcx = (minBx + maxBx) * 0.5f
+                    val bcy = (minBy + maxBy) * 0.5f + eyeDist * 0.02f
+                    val brx = max(eyeDist * 0.25f, (maxBx - minBx) * 0.74f)
+                    val bry = max(eyeDist * 0.13f, (maxBy - minBy) * 1.10f + eyeDist * 0.06f)
+                    val bShader = RadialGradient(
+                        0f,
+                        0f,
+                        1f,
+                        intArrayOf(browCoverColor, browCoverColor, browCoverTrans),
+                        floatArrayOf(0f, 0.52f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    val bPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = bShader }
+                    val ovalSave = swapCanvas.save()
+                    swapCanvas.translate(bcx, bcy)
+                    swapCanvas.scale(brx, bry)
+                    swapCanvas.drawCircle(0f, 0f, 1f, bPaint)
+                    swapCanvas.restoreToCount(ovalSave)
+                }
+                swapCanvas.restoreToCount(bSave)
             }
 
             // LAYER 2 (Face-behind-hair): Unstretched, sharp, color-matched donor face sitting ON target
@@ -1559,17 +1654,26 @@ object NativeFaceSwapEngine {
         if (splitX != null) {
             canvas.clipRect(splitX, 0f, w.toFloat(), h.toFloat())
         }
+        val visibleOrderedObjects = if (hasDiscreteLayers && adjustments.preserveTargetLayers && adjustments.showForeLayers && activeSwappedFaceCount > 0) {
+            segmentedLayers!!.objectLayers
+                .filter { it.id !in adjustments.hiddenLayerIds && !it.bitmap.isRecycled }
+                .sortedBy { it.zOrder }
+        } else {
+            emptyList()
+        }
+        val layersBehindFace = visibleOrderedObjects.filter { it.zOrder < adjustments.faceLayerZOrder }
+        val layersAboveFace = visibleOrderedObjects.filter { it.zOrder >= adjustments.faceLayerZOrder }
+
+        for (objLayer in layersBehindFace) {
+            drawTransformedCutoutLayer(canvas, objLayer)
+        }
         if (adjustments.showFaceLayer && activeSwappedFaceCount > 0) {
             canvas.drawBitmap(swapLayer, 0f, 0f, null)
         }
-        // LAYERS 3..N (Dynamic Object Cutouts: z-ordered forehead/hair/jewelry/hands/objects placed ON TOP non-destructively)
         if (hasDiscreteLayers && adjustments.showForeLayers && activeSwappedFaceCount > 0) {
-            val dynamicLayers = segmentedLayers!!.objectLayers
-            if (dynamicLayers.isNotEmpty()) {
-                for (objLayer in dynamicLayers) {
-                    if (objLayer.id !in adjustments.hiddenLayerIds && !objLayer.bitmap.isRecycled) {
-                        canvas.drawBitmap(objLayer.bitmap, 0f, 0f, null)
-                    }
+            if (segmentedLayers!!.objectLayers.isNotEmpty()) {
+                for (objLayer in layersAboveFace) {
+                    drawTransformedCutoutLayer(canvas, objLayer)
                 }
             } else {
                 canvas.drawBitmap(segmentedLayers.foreLayer, 0f, 0f, null)
@@ -1579,6 +1683,31 @@ object NativeFaceSwapEngine {
         swapLayer.recycle()
 
         return output
+    }
+
+    private fun drawTransformedCutoutLayer(canvas: Canvas, objLayer: CutoutObjectLayer) {
+        val alphaVal = ((objLayer.opacity.coerceIn(0, 100) / 100f) * 255f).toInt().coerceIn(0, 255)
+        if (alphaVal <= 0) return
+        val hasTransform = abs(objLayer.offsetX) > 0.05f ||
+            abs(objLayer.offsetY) > 0.05f ||
+            abs(objLayer.scale - 1f) > 0.002f ||
+            abs(objLayer.rotationDeg) > 0.05f
+        val paint = if (alphaVal < 255 || hasTransform) {
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                alpha = alphaVal
+            }
+        } else null
+        if (hasTransform) {
+            val m = Matrix().apply {
+                postTranslate(-objLayer.pivotX, -objLayer.pivotY)
+                postScale(objLayer.scale, objLayer.scale)
+                postRotate(objLayer.rotationDeg)
+                postTranslate(objLayer.pivotX + objLayer.offsetX, objLayer.pivotY + objLayer.offsetY)
+            }
+            canvas.drawBitmap(objLayer.bitmap, m, paint)
+        } else {
+            canvas.drawBitmap(objLayer.bitmap, 0f, 0f, paint)
+        }
     }
 
     fun drawGeometricMesh(canvas: Canvas, faces: List<DetectedFaceData>) {
