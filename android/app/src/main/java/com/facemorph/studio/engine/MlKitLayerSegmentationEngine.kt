@@ -662,7 +662,7 @@ object MlKitLayerSegmentationEngine {
                                 hairDist < colorDist * 0.88f &&
                                 colorDist > 26f &&
                                 !(tLum > 196f && sat < 0.18f && hairRefLum > 180f)
-                            val isOuterVeilOrDrape = (rVal > 0.92f || isUpperHair) &&
+                            val isOuterVeilOrDrape = (rVal > 0.92f || inUpperHair) &&
                                 coreDist > 1.24f &&
                                 pConf > 0.18f &&
                                 colorDist > 42f &&
