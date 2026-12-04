@@ -3,6 +3,8 @@ package com.facemorph.studio.engine
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -1189,7 +1191,8 @@ object NativeFaceSwapEngine {
         segmentedLayers: SegmentedTargetLayers? = null,
         angleBitmaps: Map<String, Bitmap> = emptyMap(),
         angleMetrics: Map<String, SourceFaceMetrics> = emptyMap(),
-        perFaceAdjustments: Map<String, FaceAdjustments> = emptyMap()
+        perFaceAdjustments: Map<String, FaceAdjustments> = emptyMap(),
+        editingLayerId: String? = null
     ): Bitmap {
         val w = targetBitmap.width
         val h = targetBitmap.height
@@ -1633,8 +1636,8 @@ object NativeFaceSwapEngine {
             }
         }
 
-        // Apply manual Cutout Protection Mask (protects original hair, maang tikka, jewelry, veil)
-        if (protectionMask != null && !protectionMask.isRecycled) {
+        // Apply manual Cutout Protection Mask (protects original hair, maang tikka, jewelry, veil) when not editing a single layer
+        if (protectionMask != null && !protectionMask.isRecycled && editingLayerId == null) {
             val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
             }
@@ -1654,9 +1657,30 @@ object NativeFaceSwapEngine {
         if (splitX != null) {
             canvas.clipRect(splitX, 0f, w.toFloat(), h.toFloat())
         }
-        val visibleOrderedObjects = if (hasDiscreteLayers && adjustments.preserveTargetLayers && adjustments.showForeLayers && activeSwappedFaceCount > 0) {
+        val editingObj = if (editingLayerId != null) {
+            segmentedLayers?.objectLayers?.find { it.id == editingLayerId }
+        } else null
+        val isLiveEditingLayer = editingObj != null &&
+            protectionMask != null &&
+            !protectionMask.isRecycled &&
+            editingLayerId !in adjustments.hiddenLayerIds
+
+        val hasAnySwappedFace = faces.any { it.enabled && it.assignedProfileId != null }
+        val hasModifiedOrManualLayers = !adjustments.showBackgroundLayer ||
+            isLiveEditingLayer ||
+            (segmentedLayers?.objectLayers?.any {
+                it.isManualCutout ||
+                    it.id.startsWith("layer-magic-") ||
+                    abs(it.offsetX) > 0.05f ||
+                    abs(it.offsetY) > 0.05f ||
+                    abs(it.scale - 1f) > 0.002f ||
+                    abs(it.rotationDeg) > 0.05f ||
+                    it.opacity < 100
+            } == true)
+        val shouldRenderForeStack = hasAnySwappedFace || hasModifiedOrManualLayers
+        val visibleOrderedObjects = if (hasDiscreteLayers && adjustments.preserveTargetLayers && adjustments.showForeLayers && shouldRenderForeStack) {
             segmentedLayers!!.objectLayers
-                .filter { it.id !in adjustments.hiddenLayerIds && !it.bitmap.isRecycled }
+                .filter { it.id !in adjustments.hiddenLayerIds && it.id != editingLayerId && !it.bitmap.isRecycled }
                 .sortedBy { it.zOrder }
         } else {
             emptyList()
@@ -1664,16 +1688,63 @@ object NativeFaceSwapEngine {
         val layersBehindFace = visibleOrderedObjects.filter { it.zOrder < adjustments.faceLayerZOrder }
         val layersAboveFace = visibleOrderedObjects.filter { it.zOrder >= adjustments.faceLayerZOrder }
 
+        fun drawLiveEditedLayerMask() {
+            if (!isLiveEditingLayer || editingObj == null || protectionMask == null) return
+            val opAlpha = ((editingObj.opacity.coerceIn(0, 100) / 100f) * 255f).toInt().coerceIn(0, 255)
+            if (opAlpha <= 0) return
+            val outerSave = if (opAlpha < 255) {
+                canvas.saveLayerAlpha(0f, 0f, w.toFloat(), h.toFloat(), opAlpha)
+            } else {
+                canvas.saveLayer(0f, 0f, w.toFloat(), h.toFloat(), null)
+            }
+            canvas.drawBitmap(targetBitmap, 0f, 0f, null)
+            val dstInPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+                colorFilter = ColorMatrixColorFilter(
+                    ColorMatrix(
+                        floatArrayOf(
+                            1f, 0f, 0f, 0f, 0f,
+                            0f, 1f, 0f, 0f, 0f,
+                            0f, 0f, 1f, 0f, 0f,
+                            0f, 0f, 0f, 1.085f, 0f
+                        )
+                    )
+                )
+            }
+            if (protectionMask.width == w && protectionMask.height == h) {
+                canvas.drawBitmap(protectionMask, 0f, 0f, dstInPaint)
+            } else {
+                canvas.drawBitmap(protectionMask, null, RectF(0f, 0f, w.toFloat(), h.toFloat()), dstInPaint)
+            }
+            canvas.restoreToCount(outerSave)
+        }
+
+        val liveEditBehindFace = isLiveEditingLayer && (editingObj?.zOrder ?: 0) < adjustments.faceLayerZOrder
         for (objLayer in layersBehindFace) {
+            if (liveEditBehindFace && objLayer.zOrder > editingObj!!.zOrder) {
+                drawLiveEditedLayerMask()
+            }
             drawTransformedCutoutLayer(canvas, objLayer)
         }
+        if (liveEditBehindFace && layersBehindFace.none { it.zOrder > editingObj!!.zOrder }) {
+            drawLiveEditedLayerMask()
+        }
+
         if (adjustments.showFaceLayer && activeSwappedFaceCount > 0) {
             canvas.drawBitmap(swapLayer, 0f, 0f, null)
         }
-        if (hasDiscreteLayers && adjustments.showForeLayers && activeSwappedFaceCount > 0) {
+        if (hasDiscreteLayers && adjustments.showForeLayers && shouldRenderForeStack) {
             if (segmentedLayers!!.objectLayers.isNotEmpty()) {
+                var liveDrawnAbove = !isLiveEditingLayer || liveEditBehindFace
                 for (objLayer in layersAboveFace) {
+                    if (!liveDrawnAbove && objLayer.zOrder >= editingObj!!.zOrder) {
+                        drawLiveEditedLayerMask()
+                        liveDrawnAbove = true
+                    }
                     drawTransformedCutoutLayer(canvas, objLayer)
+                }
+                if (!liveDrawnAbove) {
+                    drawLiveEditedLayerMask()
                 }
             } else {
                 canvas.drawBitmap(segmentedLayers.foreLayer, 0f, 0f, null)

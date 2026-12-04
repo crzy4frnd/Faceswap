@@ -2,6 +2,7 @@ package com.facemorph.studio.engine
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.RectF
 import com.facemorph.studio.model.CutoutLayerKind
 import com.facemorph.studio.model.CutoutObjectLayer
 import com.facemorph.studio.model.DetectedFaceData
@@ -451,21 +452,23 @@ object MlKitLayerSegmentationEngine {
 
                 for (lx in 0 until rw) {
                     val idx = rowOff + lx
+                    val rotX = roiRotX[idx]
+                    val rotY = roiRotY[idx]
                     val rVal = roiRNorm[idx]
-                    if (rVal > 1.18f) continue
+                    val isEarSideMargin = earSideSign != 0f && (rotX * earSideSign) > 0f && rotY < eyeDist * 0.95f
+                    val maxRAllowed = if (isEarSideMargin) 1.28f else 1.18f
+                    if (rVal > maxRAllowed) continue
 
                     val c = srcPixels[imgRow + rx0 + lx]
                     if (Color.alpha(c) < 25) continue
 
-                    val rotX = roiRotX[idx]
-                    val rotY = roiRotY[idx]
                     val uAbs = abs(rotX / faceHalfWRot)
                     val colBrowCeiling = lookupBrowCeiling(rotX)
                     val isUpperHairOrCrown = rotY < foreCutRotY - eyeDist * 0.05f
                     if (rVal <= 1.04f) {
                         faceAreaPixels++
                         totalFacePixels++
-                    } else if (!isUpperHairOrCrown && uAbs < 0.85f) {
+                    } else if (!isUpperHairOrCrown && !isEarSideMargin && uAbs < 0.85f) {
                         continue
                     }
 
@@ -538,33 +541,40 @@ object MlKitLayerSegmentationEngine {
 
                     var nathReveal = 0f
                     if (inNathZone) {
-                        val isBrightPearl = tLum > max(184f, skinLum + 24f) &&
-                            (tGrad > 7.5f || sat < 0.24f) &&
+                        val isBrightPearl = tLum > max(180f, skinLum + 20f) &&
+                            (tGrad > 7.0f || sat < 0.24f) &&
+                            colorDist > 22f &&
+                            (dLip > 1.05f || tLum > skinLum + 30f)
+                        val isMetallicNathGold = r > skinR * 0.76f &&
+                            (r - b) > 24f &&
+                            colorDist > 28f &&
+                            tLum > 72f &&
+                            (tGrad > 9.5f || (sat > 0.32f && tLum > skinLum * 0.82f)) &&
+                            (dLip > 1.08f || tGrad > 13f || tLum > skinLum + 16f)
+                        val isSilverNathFiligree = sat < 0.25f &&
+                            tLum > skinLum + 16f &&
+                            tGrad > 8.0f &&
                             colorDist > 24f &&
-                            (dLip > 1.05f || tLum > skinLum + 32f)
-                        val isMetallicNathGold = r > skinR * 0.80f &&
-                            (r - b) > 30f &&
-                            colorDist > 30f &&
-                            tLum > 78f &&
-                            (tGrad > 10.5f || (sat > 0.34f && tLum > skinLum * 0.84f)) &&
-                            (dLip > 1.08f || tGrad > 14f || tLum > skinLum + 16f)
-                        val isNathGemDrop = sat > 0.44f &&
-                            colorDist > 48f &&
+                            dLip > 1.10f &&
+                            dNostril > 1.12f
+                        val isNathGemDrop = sat > 0.42f &&
+                            colorDist > 45f &&
                             tGrad > 8f &&
-                            dLip > 1.18f &&
+                            dLip > 1.16f &&
                             dNostril > 1.15f
-                        val isFiligreeNathArc = tGrad > 14f &&
-                            colorDist > 38f &&
-                            tLum > skinLum * 0.78f &&
+                        val isFiligreeNathArc = tGrad > 13f &&
+                            colorDist > 35f &&
+                            tLum > skinLum * 0.76f &&
                             dLip > 1.10f &&
                             dNostril > 1.15f
 
-                        if (isBrightPearl || isMetallicNathGold || isNathGemDrop || isFiligreeNathArc) {
+                        if (isBrightPearl || isMetallicNathGold || isSilverNathFiligree || isNathGemDrop || isFiligreeNathArc) {
                             nathReveal = when {
-                                isBrightPearl -> ((tLum - (skinLum + 14f)) / 30f).coerceIn(0.76f, 1f)
-                                isMetallicNathGold -> (max(tGrad / 22f, colorDist / 60f)).coerceIn(0.76f, 1f)
-                                isNathGemDrop -> (colorDist / 64f).coerceIn(0.78f, 1f)
-                                else -> (tGrad / 24f).coerceIn(0.72f, 0.96f)
+                                isBrightPearl -> ((tLum - (skinLum + 12f)) / 28f).coerceIn(0.76f, 1f)
+                                isMetallicNathGold -> (max(tGrad / 21f, colorDist / 56f)).coerceIn(0.76f, 1f)
+                                isSilverNathFiligree -> (tGrad / 20f).coerceIn(0.74f, 0.98f)
+                                isNathGemDrop -> (colorDist / 62f).coerceIn(0.78f, 1f)
+                                else -> (tGrad / 23f).coerceIn(0.72f, 0.96f)
                             }
                         }
                     }
@@ -626,15 +636,15 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 2: Hair (strictly above eyebrow peaks at crown, plus ear-side temple hair — suppresses background halo!)
+                    // PRIORITY 2: Hair (strictly above eyebrow peaks at crown, plus ear-side temple/veil hair — suppresses background halo!)
                     if (cat == CAT_NONE && autoMaskHair && coreShield < 0.28f) {
                         val isEarSidePixel = earSideSign != 0f && (rotX * earSideSign) > eyeDist * 0.34f
                         val isFrontProfileRim = earSideSign != 0f && (rotX * earSideSign) < -eyeDist * 0.12f
                         val inUpperHair = rotY < (colBrowCeiling - eyeDist * 0.03f)
                         val inSideTempleHair = when {
-                            isEarSidePixel -> rotY < eyeDist * 0.42f && (rVal > 0.80f || uAbs > 0.72f)
+                            isEarSidePixel -> rotY < eyeDist * 0.90f && (rVal > 0.82f || uAbs > 0.76f)
                             isFrontProfileRim -> rotY < (colBrowCeiling - eyeDist * 0.04f) || (rVal > 0.95f && rotY < eyeDist * 0.12f)
-                            else -> rotY < eyeDist * 0.28f && (uAbs > 0.78f || rVal > 0.86f)
+                            else -> rotY < eyeDist * 0.34f && (uAbs > 0.78f || rVal > 0.86f)
                         }
                         val inUpperOrTempleHair = inUpperHair || inSideTempleHair
                         val passHairPerson = pConf > 0.12f || rVal <= 0.98f || aiHairConf > 0.50f
@@ -682,14 +692,27 @@ object MlKitLayerSegmentationEngine {
                         }
                     }
 
-                    // PRIORITY 4: Softly feathered Forehead skin / hijab cap strictly above eyebrow peaks
+                    // PRIORITY 4: Softly feathered Forehead skin / hijab cap above eyebrows + ear-side cheek/temple frame
                     val inForeheadSpan = rVal <= 1.08f || (uAbs < 0.92f && rotY > foreCutRotY - bh * 0.42f)
                     val passForePerson = pConf > 0.10f || rVal <= 0.98f
+                    val inEarSideFrame = earSideSign != 0f &&
+                        (rotX * earSideSign) > faceHalfWRot * 0.74f &&
+                        rotY in (colBrowCeiling - eyeDist * 0.12f)..(eyeDist * 0.76f) &&
+                        rVal in 0.86f..1.20f &&
+                        passForePerson
                     if (cat == CAT_NONE && inForeheadSpan && rotY < archedCutRotY && passForePerson) {
                         val ft = ((archedCutRotY - rotY) / fadeBandY).coerceIn(0f, 1f)
                         val smoothFt = ft * ft * (3f - 2f * ft)
                         val fa = if (ft >= 0.72f) 1f else smoothFt
                         if (fa > 0.03f) {
+                            reveal = fa
+                            cat = CAT_FOREHEAD
+                        }
+                    } else if (cat == CAT_NONE && inEarSideFrame && coreShield < 0.18f) {
+                        val earEdgeT = (((rotX * earSideSign) - faceHalfWRot * 0.74f) / max(8f, eyeDist * 0.24f)).coerceIn(0f, 1f)
+                        val vertFade = (1f - ((rotY - eyeDist * 0.48f) / max(8f, eyeDist * 0.28f)).coerceIn(0f, 1f))
+                        val fa = (earEdgeT * earEdgeT * (3f - 2f * earEdgeT)) * vertFade * 0.92f
+                        if (fa > 0.04f) {
                             reveal = fa
                             cat = CAT_FOREHEAD
                         }
@@ -943,15 +966,49 @@ object MlKitLayerSegmentationEngine {
             val safeDenom = max(1, faceAreaPixels)
             val prefix = if (faces.size > 1) "P${faceIndex + 1} · " else ""
 
-            if (foreheadPixels.size >= minForeheadPixels) {
+            // Consolidate Layer 1 ("Forehead & Side"): Forehead + Crown/Tikka + Upper & Ear-Side Hair/Veil
+            // Consolidate Layer 2 ("Nath / Jewel"): Lower nose-ring, cheek chain & face-center jewelry as an independent layer
+            val foreAndSideFramePixels = ArrayList<Int>(foreheadPixels.size + 512).apply {
+                addAll(foreheadPixels)
+            }
+            val remainingClusters = ArrayList<RawCluster>(rawClusters.size)
+            val lowerJewelryPixels = ArrayList<Int>(256)
+            var lowerJSumX = 0L
+            var lowerJSumY = 0L
+            var mergedHairFrame = false
+
+            for (cl in rawClusters) {
+                when (cl.cat) {
+                    CAT_HAIR -> {
+                        mergedHairFrame = true
+                        hasHairLayer = true
+                        hairLayerCount++
+                        cl.pixels.forEach { foreAndSideFramePixels.add(it) }
+                    }
+                    CAT_ACCESSORY -> {
+                        val cyNorm = cl.sumY.toFloat() / max(1, cl.pixels.size * rh)
+                        if (cyNorm < 0.48f) {
+                            hasForegroundObjects = true
+                            cl.pixels.forEach { foreAndSideFramePixels.add(it) }
+                        } else {
+                            cl.pixels.forEach { lowerJewelryPixels.add(it) }
+                            lowerJSumX += cl.sumX
+                            lowerJSumY += cl.sumY
+                        }
+                    }
+                    else -> remainingClusters.add(cl)
+                }
+            }
+
+            if (foreAndSideFramePixels.size >= minForeheadPixels) {
                 hasForeheadLayer = true
-                val fhArr = foreheadPixels.toIntArray()
+                val fhArr = foreAndSideFramePixels.toIntArray()
                 val covPct = ((fhArr.size * 100f) / safeDenom).toInt().coerceIn(1, 100)
                 val (fhBmp, fhRect) = buildCutoutBitmap(fhArr)
                 objectLayers.add(
                     CutoutObjectLayer(
                         id = "layer-f$faceIndex-forehead",
-                        name = "${prefix}Forehead",
+                        name = if (mergedHairFrame || earSideSign != 0f) "${prefix}Forehead & Side" else "${prefix}Forehead",
                         kind = CutoutLayerKind.FOREHEAD,
                         zOrder = 10,
                         coveragePct = covPct,
@@ -967,60 +1024,15 @@ object MlKitLayerSegmentationEngine {
                 )
             }
 
-            // Consolidate accessory pearls/chain beads into clean anatomical zones (Tikka/Crown, Crown/Veil, Jewelry)
-            // so intricate maang tikka or matha-patti beads never drop past the 4-layer cap.
-            val nonAccClusters = ArrayList<RawCluster>(rawClusters.size)
-            val tikkaPixels = ArrayList<Int>(256)
-            var tikkaSumX = 0L
-            var tikkaSumY = 0L
-            val crownVeilPixels = ArrayList<Int>(256)
-            var crownSumX = 0L
-            var crownSumY = 0L
-            val lowerJewelryPixels = ArrayList<Int>(256)
-            var lowerJSumX = 0L
-            var lowerJSumY = 0L
-
-            for (cl in rawClusters) {
-                if (cl.cat == CAT_ACCESSORY) {
-                    val cxNorm = cl.sumX.toFloat() / max(1, cl.pixels.size * rw)
-                    val cyNorm = cl.sumY.toFloat() / max(1, cl.pixels.size * rh)
-                    when {
-                        cyNorm < 0.48f && cxNorm in 0.30f..0.70f -> {
-                            cl.pixels.forEach { tikkaPixels.add(it) }
-                            tikkaSumX += cl.sumX
-                            tikkaSumY += cl.sumY
-                        }
-                        cyNorm < 0.48f -> {
-                            cl.pixels.forEach { crownVeilPixels.add(it) }
-                            crownSumX += cl.sumX
-                            crownSumY += cl.sumY
-                        }
-                        else -> {
-                            cl.pixels.forEach { lowerJewelryPixels.add(it) }
-                            lowerJSumX += cl.sumX
-                            lowerJSumY += cl.sumY
-                        }
-                    }
-                } else {
-                    nonAccClusters.add(cl)
-                }
-            }
-            if (tikkaPixels.isNotEmpty()) {
-                nonAccClusters.add(RawCluster(CAT_ACCESSORY, tikkaPixels.toIntArray(), tikkaSumX, tikkaSumY))
-            }
-            if (crownVeilPixels.isNotEmpty()) {
-                nonAccClusters.add(RawCluster(CAT_ACCESSORY, crownVeilPixels.toIntArray(), crownSumX, crownSumY))
-            }
             if (lowerJewelryPixels.isNotEmpty()) {
-                nonAccClusters.add(RawCluster(CAT_ACCESSORY, lowerJewelryPixels.toIntArray(), lowerJSumX, lowerJSumY))
+                remainingClusters.add(RawCluster(CAT_ACCESSORY, lowerJewelryPixels.toIntArray(), lowerJSumX, lowerJSumY))
             }
 
-            nonAccClusters.sortByDescending { it.pixels.size }
+            remainingClusters.sortByDescending { it.pixels.size }
             val catCounts = IntArray(6)
-            for (cl in nonAccClusters) {
+            for (cl in remainingClusters) {
                 val limit = when (cl.cat) {
-                    CAT_HAIR -> 4
-                    CAT_ACCESSORY -> 3
+                    CAT_ACCESSORY -> 2
                     CAT_HAND_FINGER -> 2
                     else -> 3
                 }
@@ -1029,20 +1041,7 @@ object MlKitLayerSegmentationEngine {
                 catCounts[cl.cat] = count
 
                 val (kind, zBase) = categoryKind(cl.cat)
-                val cxNorm = cl.sumX.toFloat() / max(1, cl.pixels.size * rw)
-                val cyNorm = cl.sumY.toFloat() / max(1, cl.pixels.size * rh)
-                val sideTag = when {
-                    cxNorm < 0.42f -> "Left"
-                    cxNorm > 0.58f -> "Right"
-                    else -> "Center"
-                }
-
                 val name = when (cl.cat) {
-                    CAT_HAIR -> {
-                        hasHairLayer = true
-                        hairLayerCount++
-                        if (count == 1) "${prefix}Hair ($sideTag)" else "${prefix}Hair #$count"
-                    }
                     CAT_HAND_FINGER -> {
                         hasForegroundObjects = true
                         handObjectCount++
@@ -1050,11 +1049,7 @@ object MlKitLayerSegmentationEngine {
                     }
                     CAT_ACCESSORY -> {
                         hasForegroundObjects = true
-                        when {
-                            cyNorm < 0.48f && cxNorm in 0.30f..0.70f -> "${prefix}Tikka/Crown"
-                            cyNorm < 0.48f -> "${prefix}Crown/Veil"
-                            else -> "${prefix}Nath/Jewel${if (count > 1) " #$count" else ""}"
-                        }
+                        if (count == 1) "${prefix}Nath / Jewel" else "${prefix}Nath / Jewel #$count"
                     }
                     else -> {
                         hasForegroundObjects = true

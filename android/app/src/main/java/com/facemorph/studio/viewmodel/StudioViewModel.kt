@@ -5,10 +5,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Shader
 import android.net.Uri
 import androidx.compose.runtime.getValue
@@ -110,7 +113,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var splitCompareEnabled by mutableStateOf(false)
     var splitComparePercent by mutableFloatStateOf(50f)
 
-    // Cutout / Protect Foreground Mask Brush & Magic Tap (preserves original hair, maang tikka, veil, jewelry)
+    // Cutout / Protect Foreground Mask Brush & Magic Tap (supports multiple independent Cutout Layers)
     var cutoutProtectionMask by mutableStateOf<Bitmap?>(null)
     var cutoutMaskVersion by mutableIntStateOf(0)
     var isCutoutBrushMode by mutableStateOf(false)
@@ -120,6 +123,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var cutoutBrushSizePx by mutableFloatStateOf(34f)
     var cutoutBrushHardness by mutableFloatStateOf(65f)
     var cutoutShowOverlay by mutableStateOf(true)
+    var cutoutPreviewIsolated by mutableStateOf(false)
+    var editingCutoutLayerId by mutableStateOf<String?>(null)
+    var selectedLayerId by mutableStateOf<String?>(null)
+    var showFloatingLayersPanel by mutableStateOf(false)
     var canUndoCutoutMask by mutableStateOf(false)
     private val cutoutUndoStack = ArrayDeque<Bitmap>(8)
 
@@ -130,6 +137,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val angleCutoutCache = mutableStateMapOf<String, Bitmap>()
     val angleMetricsCache = mutableStateMapOf<String, SourceFaceMetrics>()
     val targetFaceThumbCache = mutableStateMapOf<String, Bitmap>()
+    val cutoutLayerThumbCache = mutableStateMapOf<String, Bitmap>()
     val wardrobeBitmapCache = mutableStateMapOf<String, Bitmap>()
     val backgroundBitmapCache = mutableStateMapOf<String, Bitmap>()
 
@@ -508,14 +516,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         isSegmentingLayers = false
         detectedFaces = emptyList()
         selectedFaceId = null
+        selectedLayerId = null
+        editingCutoutLayerId = null
+        cutoutPreviewIsolated = false
+        showFloatingLayersPanel = false
         targetFaceThumbCache.clear()
+        cutoutLayerThumbCache.clear()
         perFaceAdjustments = emptyMap()
         bodySubjectFaceId = null
         bodyScan = null
         isSkinSamplingMode = false
         isCutoutBrushMode = false
         clearCutoutMask()
-        _adjustments = _adjustments.copy(manualSkinPatch = null, hiddenLayerIds = emptySet())
+        _adjustments = _adjustments.copy(manualSkinPatch = null, hiddenLayerIds = emptySet(), faceLayerZOrder = 5)
     }
 
     fun rescanTargetFaces() {
@@ -535,9 +548,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val bmp = targetBitmap ?: return
         val facesSnapshot = detectedFaces
         val adjSnapshot = adjustments
-        val existingMagic = segmentedTargetLayers?.objectLayers
-            ?.filter { it.id.startsWith("layer-magic-") && !it.bitmap.isRecycled }
-            ?: emptyList()
+        val prevLayers = segmentedTargetLayers?.objectLayers.orEmpty()
+        val existingCustom = prevLayers
+            .filter { (it.id.startsWith("layer-magic-") || it.isManualCutout) && !it.bitmap.isRecycled }
+        val prevById = prevLayers.associateBy { it.id }
         isSegmentingLayers = true
         viewModelScope.launch(Dispatchers.IO) {
             val rawLayers = MlKitLayerSegmentationEngine.extractTargetSceneLayers(
@@ -550,28 +564,47 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 foreheadCutShift = adjSnapshot.foreheadCutShift,
                 foreheadSoftness = adjSnapshot.foreheadSoftness
             )
-            val mergedLayers = if (existingMagic.isNotEmpty()) {
-                val combined = (rawLayers.objectLayers + existingMagic).sortedBy { it.zOrder }
-                val totalLayers = 2 + combined.size
-                rawLayers.copy(
-                    objectLayers = combined,
-                    summary = rawLayers.summary.copy(
-                        hasForegroundObjects = true,
-                        totalLayerCount = totalLayers,
-                        objectLayerCount = combined.size,
-                        decisionNote = "$totalLayers Layers · ${existingMagic.size} Magic + Auto"
+            val restoredAuto = rawLayers.objectLayers.map { layer ->
+                val prev = prevById[layer.id]
+                if (prev != null) {
+                    layer.copy(
+                        zOrder = prev.zOrder,
+                        offsetX = prev.offsetX,
+                        offsetY = prev.offsetY,
+                        scale = prev.scale,
+                        rotationDeg = prev.rotationDeg,
+                        opacity = prev.opacity
                     )
-                )
-            } else {
-                rawLayers
+                } else layer
             }
+            val combined = (restoredAuto + existingCustom).sortedBy { it.zOrder }
+            val totalLayers = 2 + combined.size
+            val mergedLayers = rawLayers.copy(
+                objectLayers = combined,
+                summary = rawLayers.summary.copy(
+                    hasForegroundObjects = rawLayers.summary.hasForegroundObjects || existingCustom.isNotEmpty(),
+                    totalLayerCount = totalLayers,
+                    objectLayerCount = combined.size,
+                    decisionNote = if (existingCustom.isNotEmpty()) {
+                        "$totalLayers Layers · ${existingCustom.size} Custom + Auto"
+                    } else {
+                        rawLayers.summary.decisionNote
+                    }
+                )
+            )
+            val thumbs = combined.associate { it.id to buildCutoutThumbBitmap(it) }
             withContext(Dispatchers.Main) {
                 if (targetBitmap === bmp) {
                     segmentedTargetLayers = mergedLayers
-                    val validIds = mergedLayers.objectLayers.map { it.id }.toSet()
+                    cutoutLayerThumbCache.clear()
+                    cutoutLayerThumbCache.putAll(thumbs)
+                    val validIds = combined.map { it.id }.toSet()
                     adjustments = adjustments.copy(
                         hiddenLayerIds = adjustments.hiddenLayerIds.intersect(validIds)
                     )
+                    if (selectedLayerId != null && selectedLayerId != "layer-face" && selectedLayerId != "layer-bg" && selectedLayerId !in validIds) {
+                        selectedLayerId = null
+                    }
                     if (!silent) {
                         showToast(mergedLayers.summary.decisionNote)
                     }
@@ -730,6 +763,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         decisionNote = "$nextTotal Layers · Added Magic #$magicNum"
                     )
                 )
+                cutoutLayerThumbCache[newLayer.id] = buildCutoutThumbBitmap(newLayer)
+                selectedLayerId = newLayer.id
                 adjustments = adjustments.copy(preserveTargetLayers = true, showForeLayers = true)
                 showToast("Magic #$magicNum cutout added (${selected.size}px)")
             }
@@ -738,9 +773,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearMagicCutouts() {
         val cur = segmentedTargetLayers ?: return
-        val remaining = cur.objectLayers.filterNot { it.id.startsWith("layer-magic-") }
-        val removedIds = cur.objectLayers.filter { it.id.startsWith("layer-magic-") }.map { it.id }.toSet()
+        val remaining = cur.objectLayers.filterNot { it.id.startsWith("layer-magic-") || it.isManualCutout }
+        val removedIds = cur.objectLayers.filter { it.id.startsWith("layer-magic-") || it.isManualCutout }.map { it.id }.toSet()
         if (removedIds.isEmpty()) return
+        removedIds.forEach { cutoutLayerThumbCache.remove(it) }
+        if (selectedLayerId in removedIds) selectedLayerId = null
         val nextTotal = 2 + remaining.size
         segmentedTargetLayers = cur.copy(
             objectLayers = remaining,
@@ -754,9 +791,410 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleCutoutObjectLayer(layerId: String) {
+        if (layerId == "layer-face") {
+            adjustments = adjustments.copy(showFaceLayer = !adjustments.showFaceLayer)
+            return
+        }
+        if (layerId == "layer-bg") {
+            adjustments = adjustments.copy(showBackgroundLayer = !adjustments.showBackgroundLayer)
+            return
+        }
         val cur = adjustments.hiddenLayerIds
         val next = if (layerId in cur) cur - layerId else cur + layerId
         adjustments = adjustments.copy(hiddenLayerIds = next)
+    }
+
+    fun buildCutoutThumbBitmap(layer: CutoutObjectLayer, sizePx: Int = 88): Bitmap {
+        val out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
+        if (layer.bitmap.isRecycled) return out
+        val bw = layer.bitmap.width.toFloat()
+        val bh = layer.bitmap.height.toFloat()
+        val rawW = max(16f, layer.boundsRight - layer.boundsLeft)
+        val rawH = max(16f, layer.boundsBottom - layer.boundsTop)
+        val pad = max(rawW, rawH) * 0.14f
+        val cx = (layer.boundsLeft + layer.boundsRight) * 0.5f
+        val cy = (layer.boundsTop + layer.boundsBottom) * 0.5f
+        val halfSide = max(rawW, rawH) * 0.5f + pad
+        val sL = (cx - halfSide).toInt().coerceIn(0, max(0, layer.bitmap.width - 2))
+        val sT = (cy - halfSide).toInt().coerceIn(0, max(0, layer.bitmap.height - 2))
+        val sR = (cx + halfSide).toInt().coerceIn(sL + 2, max(2, bw.toInt()))
+        val sB = (cy + halfSide).toInt().coerceIn(sT + 2, max(2, bh.toInt()))
+        Canvas(out).drawBitmap(
+            layer.bitmap,
+            Rect(sL, sT, sR, sB),
+            RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()),
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        )
+        return out
+    }
+
+    fun startNewManualCutoutLayer() {
+        if (targetBitmap == null) return
+        clearCutoutMask()
+        editingCutoutLayerId = null
+        isSkinSamplingMode = false
+        adjustments = adjustments.copy(showGeometricMesh = false)
+        cutoutMagicTapMode = false
+        cutoutBrushProtect = true
+        cutoutShowOverlay = true
+        cutoutPreviewIsolated = false
+        isCutoutBrushMode = true
+    }
+
+    fun editCutoutLayerWithBrush(layerId: String) {
+        val bmp = targetBitmap ?: return
+        val layer = segmentedTargetLayers?.objectLayers?.find { it.id == layerId } ?: return
+        if (layer.bitmap.isRecycled) return
+        clearCutoutMask()
+        val w = bmp.width
+        val h = bmp.height
+        val baked = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
+        val bakedCanvas = Canvas(baked)
+        val m = Matrix().apply {
+            postTranslate(-layer.pivotX, -layer.pivotY)
+            postScale(layer.scale, layer.scale)
+            postRotate(layer.rotationDeg)
+            postTranslate(layer.pivotX + layer.offsetX, layer.pivotY + layer.offsetY)
+        }
+        bakedCanvas.drawBitmap(layer.bitmap, m, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+
+        val total = w * h
+        val bakedPx = IntArray(total)
+        baked.getPixels(bakedPx, 0, w, 0, 0, w, h)
+        baked.recycle()
+
+        val maskPx = IntArray(total)
+        for (i in 0 until total) {
+            val a = Color.alpha(bakedPx[i])
+            if (a > 12) {
+                val brushA = ((a / 255f) * 235f).toInt().coerceIn(14, 235)
+                maskPx[i] = Color.argb(brushA, 244, 63, 94)
+            }
+        }
+        val maskBmp = Bitmap.createBitmap(maskPx, w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
+        cutoutProtectionMask = maskBmp
+        cutoutMaskVersion++
+        editingCutoutLayerId = layerId
+        isSkinSamplingMode = false
+        adjustments = adjustments.copy(showGeometricMesh = false)
+        cutoutMagicTapMode = false
+        cutoutBrushProtect = true
+        cutoutShowOverlay = true
+        cutoutPreviewIsolated = false
+        isCutoutBrushMode = true
+    }
+
+    fun cancelBrushCutoutSession() {
+        clearCutoutMask()
+        editingCutoutLayerId = null
+        isCutoutBrushMode = false
+        cutoutMagicTapMode = false
+        cutoutPreviewIsolated = false
+    }
+
+    fun commitBrushCutoutLayer() {
+        val bmp = targetBitmap ?: return
+        val mask = cutoutProtectionMask
+        if (mask == null || mask.isRecycled) {
+            cancelBrushCutoutSession()
+            return
+        }
+        val editId = editingCutoutLayerId
+        val curLayers = segmentedTargetLayers
+        viewModelScope.launch(Dispatchers.Default) {
+            val w = bmp.width
+            val h = bmp.height
+            val total = w * h
+            val srcPx = IntArray(total)
+            val maskPx = IntArray(total)
+            bmp.getPixels(srcPx, 0, w, 0, 0, w, h)
+            if (mask.width == w && mask.height == h) {
+                mask.getPixels(maskPx, 0, w, 0, 0, w, h)
+            } else {
+                val scaled = Bitmap.createScaledBitmap(mask, w, h, true)
+                scaled.getPixels(maskPx, 0, w, 0, 0, w, h)
+                scaled.recycle()
+            }
+
+            val outPx = IntArray(total)
+            var count = 0
+            var minX = w.toFloat()
+            var minY = h.toFloat()
+            var maxX = 0f
+            var maxY = 0f
+
+            for (i in 0 until total) {
+                val ma = Color.alpha(maskPx[i])
+                if (ma > 12) {
+                    val outA = ((ma / 235f) * 255f).toInt().coerceIn(0, 255)
+                    val sc = srcPx[i]
+                    outPx[i] = Color.argb(outA, Color.red(sc), Color.green(sc), Color.blue(sc))
+                    count++
+                    val x = i % w
+                    val y = i / w
+                    if (x < minX) minX = x.toFloat()
+                    if (y < minY) minY = y.toFloat()
+                    if (x + 1f > maxX) maxX = x + 1f
+                    if (y + 1f > maxY) maxY = y + 1f
+                }
+            }
+
+            if (count < 12) {
+                withContext(Dispatchers.Main) {
+                    showToast("Brush over an object or forehead first")
+                }
+                return@launch
+            }
+
+            val cutBmp = Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
+            val firstFaceArea = detectedFaces.firstOrNull()?.let {
+                max(400f, (it.boxRight - it.boxLeft) * (it.boxBottom - it.boxTop))
+            } ?: (total * 0.18f)
+            val covPct = ((count * 100f) / firstFaceArea).toInt().coerceIn(1, 100)
+
+            withContext(Dispatchers.Main) {
+                if (targetBitmap !== bmp) {
+                    cutBmp.recycle()
+                    return@withContext
+                }
+                val baseLayers = curLayers ?: SegmentedTargetLayers(
+                    backgroundLayer = bmp.copy(Bitmap.Config.ARGB_8888, false).apply { setHasAlpha(true) },
+                    foreLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) },
+                    summary = LayerSegmentationSummary(),
+                    objectLayers = emptyList()
+                )
+                val existingList = baseLayers.objectLayers
+                val savedLayer: CutoutObjectLayer
+                val nextObjects: List<CutoutObjectLayer>
+                if (editId != null && existingList.any { it.id == editId }) {
+                    val old = existingList.first { it.id == editId }
+                    savedLayer = old.copy(
+                        coveragePct = covPct,
+                        pixelCount = count,
+                        bitmap = cutBmp,
+                        boundsLeft = minX,
+                        boundsTop = minY,
+                        boundsRight = maxX,
+                        boundsBottom = maxY,
+                        pivotX = (minX + maxX) * 0.5f,
+                        pivotY = (minY + maxY) * 0.5f,
+                        offsetX = 0f,
+                        offsetY = 0f,
+                        scale = 1f,
+                        rotationDeg = 0f
+                    )
+                    nextObjects = existingList.map { if (it.id == editId) savedLayer else it }.sortedBy { it.zOrder }
+                } else {
+                    val manualNum = existingList.count { it.isManualCutout } + 1
+                    val topZ = max(
+                        adjustments.faceLayerZOrder,
+                        existingList.maxOfOrNull { it.zOrder } ?: adjustments.faceLayerZOrder
+                    ) + 10
+                    savedLayer = CutoutObjectLayer(
+                        id = "layer-cut-${System.currentTimeMillis()}",
+                        name = "Cutout #$manualNum",
+                        kind = CutoutLayerKind.OBJECT,
+                        zOrder = topZ,
+                        coveragePct = covPct,
+                        pixelCount = count,
+                        bitmap = cutBmp,
+                        boundsLeft = minX,
+                        boundsTop = minY,
+                        boundsRight = maxX,
+                        boundsBottom = maxY,
+                        pivotX = (minX + maxX) * 0.5f,
+                        pivotY = (minY + maxY) * 0.5f,
+                        isManualCutout = true
+                    )
+                    nextObjects = (existingList + savedLayer).sortedBy { it.zOrder }
+                }
+
+                val nextTotal = 2 + nextObjects.size
+                segmentedTargetLayers = baseLayers.copy(
+                    objectLayers = nextObjects,
+                    summary = baseLayers.summary.copy(
+                        hasForegroundObjects = true,
+                        totalLayerCount = nextTotal,
+                        objectLayerCount = nextObjects.size,
+                        decisionNote = "$nextTotal Layers · ${savedLayer.name} saved"
+                    )
+                )
+                cutoutLayerThumbCache[savedLayer.id] = buildCutoutThumbBitmap(savedLayer)
+                clearCutoutMask()
+                editingCutoutLayerId = null
+                isCutoutBrushMode = false
+                cutoutMagicTapMode = false
+                cutoutPreviewIsolated = false
+                selectedLayerId = savedLayer.id
+                adjustments = adjustments.copy(
+                    preserveTargetLayers = true,
+                    showForeLayers = true,
+                    hiddenLayerIds = adjustments.hiddenLayerIds - savedLayer.id
+                )
+                showToast("${savedLayer.name} saved (${covPct}%)")
+            }
+        }
+    }
+
+    fun getOrderedStackIdsDescending(): List<String> {
+        val objects = segmentedTargetLayers?.objectLayers.orEmpty()
+        val entries = buildList {
+            objects.forEach { add(it.id to it.zOrder) }
+            add("layer-face" to adjustments.faceLayerZOrder)
+        }
+        return entries.sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { it.first }).map { it.first }
+    }
+
+    fun moveStackLayer(layerId: String, moveUp: Boolean) {
+        val curLayers = segmentedTargetLayers ?: return
+        val ordered = getOrderedStackIdsDescending().toMutableList()
+        val idx = ordered.indexOf(layerId)
+        if (idx < 0) return
+        val swapIdx = if (moveUp) idx - 1 else idx + 1
+        if (swapIdx !in ordered.indices) return
+        val tmp = ordered[idx]
+        ordered[idx] = ordered[swapIdx]
+        ordered[swapIdx] = tmp
+
+        val total = ordered.size
+        val newZById = ordered.mapIndexed { i, id -> id to ((total - i) * 10) }.toMap()
+        val nextObjects = curLayers.objectLayers.map { layer ->
+            layer.copy(zOrder = newZById[layer.id] ?: layer.zOrder)
+        }.sortedBy { it.zOrder }
+        val nextFaceZ = newZById["layer-face"] ?: adjustments.faceLayerZOrder
+        segmentedTargetLayers = curLayers.copy(objectLayers = nextObjects)
+        adjustments = adjustments.copy(faceLayerZOrder = nextFaceZ)
+    }
+
+    fun updateCutoutLayerTransform(
+        layerId: String,
+        deltaX: Float = 0f,
+        deltaY: Float = 0f,
+        scale: Float? = null,
+        rotationDeg: Float? = null,
+        opacity: Int? = null
+    ) {
+        if (layerId == "layer-face") {
+            adjustments = adjustments.copy(
+                offsetX = (adjustments.offsetX + deltaX).coerceIn(-180f, 180f),
+                offsetY = (adjustments.offsetY + deltaY).coerceIn(-180f, 180f),
+                scale = (scale ?: adjustments.scale).coerceIn(0.65f, 1.45f),
+                rotation = (rotationDeg ?: adjustments.rotation).coerceIn(-45f, 45f),
+                swapStrength = (opacity ?: adjustments.swapStrength).coerceIn(0, 100)
+            )
+            return
+        }
+        val cur = segmentedTargetLayers ?: return
+        val nextObjects = cur.objectLayers.map { layer ->
+            if (layer.id == layerId) {
+                layer.copy(
+                    offsetX = (layer.offsetX + deltaX).coerceIn(-360f, 360f),
+                    offsetY = (layer.offsetY + deltaY).coerceIn(-360f, 360f),
+                    scale = (scale ?: layer.scale).coerceIn(0.40f, 2.40f),
+                    rotationDeg = (rotationDeg ?: layer.rotationDeg).coerceIn(-180f, 180f),
+                    opacity = (opacity ?: layer.opacity).coerceIn(0, 100)
+                )
+            } else layer
+        }
+        segmentedTargetLayers = cur.copy(objectLayers = nextObjects)
+    }
+
+    fun resetCutoutLayerTransform(layerId: String) {
+        if (layerId == "layer-face") {
+            adjustments = adjustments.copy(
+                offsetX = 0f,
+                offsetY = 0f,
+                scale = 1f,
+                rotation = 0f,
+                swapStrength = 100
+            )
+            return
+        }
+        val cur = segmentedTargetLayers ?: return
+        val nextObjects = cur.objectLayers.map { layer ->
+            if (layer.id == layerId) {
+                layer.copy(offsetX = 0f, offsetY = 0f, scale = 1f, rotationDeg = 0f, opacity = 100)
+            } else layer
+        }
+        segmentedTargetLayers = cur.copy(objectLayers = nextObjects)
+    }
+
+    fun duplicateCutoutLayer(layerId: String) {
+        val cur = segmentedTargetLayers ?: return
+        val src = cur.objectLayers.find { it.id == layerId } ?: return
+        if (src.bitmap.isRecycled) return
+        val copyBmp = src.bitmap.copy(Bitmap.Config.ARGB_8888, false).apply { setHasAlpha(true) }
+        val newZ = (cur.objectLayers.maxOfOrNull { it.zOrder } ?: adjustments.faceLayerZOrder) + 10
+        val dup = src.copy(
+            id = "layer-dup-${System.currentTimeMillis()}",
+            name = "${src.name} Copy",
+            zOrder = newZ,
+            offsetX = src.offsetX + 12f,
+            offsetY = src.offsetY + 12f,
+            bitmap = copyBmp,
+            isManualCutout = true
+        )
+        val nextObjects = (cur.objectLayers + dup).sortedBy { it.zOrder }
+        val nextTotal = 2 + nextObjects.size
+        segmentedTargetLayers = cur.copy(
+            objectLayers = nextObjects,
+            summary = cur.summary.copy(
+                totalLayerCount = nextTotal,
+                objectLayerCount = nextObjects.size,
+                decisionNote = "$nextTotal Layers · Duplicated ${src.name}"
+            )
+        )
+        cutoutLayerThumbCache[dup.id] = buildCutoutThumbBitmap(dup)
+        selectedLayerId = dup.id
+    }
+
+    fun deleteCutoutLayer(layerId: String) {
+        val cur = segmentedTargetLayers ?: return
+        val remaining = cur.objectLayers.filterNot { it.id == layerId }
+        if (remaining.size == cur.objectLayers.size) return
+        cutoutLayerThumbCache.remove(layerId)
+        if (selectedLayerId == layerId) selectedLayerId = null
+        val nextTotal = 2 + remaining.size
+        segmentedTargetLayers = cur.copy(
+            objectLayers = remaining,
+            summary = cur.summary.copy(
+                totalLayerCount = nextTotal,
+                objectLayerCount = remaining.size,
+                decisionNote = "$nextTotal Layers"
+            )
+        )
+        adjustments = adjustments.copy(hiddenLayerIds = adjustments.hiddenLayerIds - layerId)
+    }
+
+    fun buildIsolatedMaskPreviewBitmap(): Bitmap? {
+        val bmp = targetBitmap ?: return null
+        val mask = cutoutProtectionMask ?: return null
+        if (mask.isRecycled) return null
+        val w = bmp.width
+        val h = bmp.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setHasAlpha(true) }
+        val total = w * h
+        val srcPx = IntArray(total)
+        val maskPx = IntArray(total)
+        val outPx = IntArray(total)
+        bmp.getPixels(srcPx, 0, w, 0, 0, w, h)
+        if (mask.width == w && mask.height == h) {
+            mask.getPixels(maskPx, 0, w, 0, 0, w, h)
+        } else {
+            val scaled = Bitmap.createScaledBitmap(mask, w, h, true)
+            scaled.getPixels(maskPx, 0, w, 0, 0, w, h)
+            scaled.recycle()
+        }
+        for (i in 0 until total) {
+            val ma = Color.alpha(maskPx[i])
+            if (ma > 12) {
+                val outA = ((ma / 235f) * 255f).toInt().coerceIn(0, 255)
+                val sc = srcPx[i]
+                outPx[i] = Color.argb(outA, Color.red(sc), Color.green(sc), Color.blue(sc))
+            }
+        }
+        out.setPixels(outPx, 0, w, 0, 0, w, h)
+        return out
     }
 
     private suspend fun applyTargetBitmap(bmp: Bitmap) {
@@ -821,21 +1259,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             foreheadCutShift = adjSnapshot.foreheadCutShift,
             foreheadSoftness = adjSnapshot.foreheadSoftness
         )
+        val layerThumbs = layers.objectLayers.associate { it.id to buildCutoutThumbBitmap(it) }
         withContext(Dispatchers.Main) {
             targetBitmap = bmp
             detectedFaces = faces
             targetFaceThumbCache.clear()
             targetFaceThumbCache.putAll(thumbsMap)
+            cutoutLayerThumbCache.clear()
+            cutoutLayerThumbCache.putAll(layerThumbs)
             segmentedTargetLayers = layers
             isSegmentingLayers = false
             selectedFaceId = firstFace?.id
+            selectedLayerId = null
+            editingCutoutLayerId = null
+            cutoutPreviewIsolated = false
             bodySubjectFaceId = firstFace?.id
             bodyScan = scan
             lastScanMatchScore = faces.mapNotNull { it.angleMatchScore }.maxOrNull() ?: 0
             isSkinSamplingMode = false
             isCutoutBrushMode = false
             clearCutoutMask()
-            val resetBase = _adjustments.copy(manualSkinPatch = null, hiddenLayerIds = emptySet())
+            val resetBase = _adjustments.copy(manualSkinPatch = null, hiddenLayerIds = emptySet(), faceLayerZOrder = 5)
             _adjustments = resetBase
             perFaceAdjustments = if (firstFace != null) mapOf(firstFace.id to resetBase) else emptyMap()
             if (faces.isEmpty()) {
