@@ -122,7 +122,7 @@ object FaceSwapEdgeBlendShader {
 
         // Directional blending: keep cheeks/chin/jaw solid ON target while blending smoothly at Forehead & (on side faces) Ear side
         val featherNorm = featherRatio.coerceIn(0.10f, 0.90f)
-        val baseCore = (0.91f - featherNorm * 0.09f - if (smartBlend) 0.01f else 0f).coerceIn(0.80f, 0.94f)
+        val baseCore = (0.93f - featherNorm * 0.06f - if (smartBlend) 0.01f else 0f).coerceIn(0.84f, 0.95f)
         val halfW = w * cxAnchor
         val halfH = h * cyAnchor
         val rxInv = 1f / max(1f, w * 0.49f)
@@ -201,16 +201,16 @@ object FaceSwapEdgeBlendShader {
                 val dBrowR = browRSum / browCnt
                 val dBrowG = browGSum / browCnt
                 val dBrowB = browBSum / browCnt
-                val deltaR = (refForeR - dBrowR).coerceIn(-48f, 48f)
-                val deltaG = (refForeG - dBrowG).coerceIn(-48f, 48f)
-                val deltaB = (refForeB - dBrowB).coerceIn(-48f, 48f)
-                val endY = ((effectiveForeCut + 0.16f + foreheadSoftness.coerceIn(0.15f, 1f) * 0.08f) * h)
+                val deltaR = (refForeR - dBrowR).coerceIn(-20f, 20f)
+                val deltaG = (refForeG - dBrowG).coerceIn(-20f, 20f)
+                val deltaB = (refForeB - dBrowB).coerceIn(-20f, 20f)
+                val endY = ((effectiveForeCut + 0.14f + foreheadSoftness.coerceIn(0.15f, 1f) * 0.07f) * h)
                     .toInt().coerceIn(2, h)
                 val bandSpan = max(8f, endY - effectiveForeCut * h * 0.4f)
                 for (y in 0 until endY) {
                     val row = y * w
                     val yt = ((endY - y) / bandSpan).coerceIn(0f, 1f)
-                    val wVert = (yt * yt * (3f - 2f * yt)) * harmStrength * 0.85f
+                    val wVert = (yt * yt * (3f - 2f * yt)) * harmStrength * 0.45f
                     if (wVert <= 0.01f) continue
                     for (x in 0 until w) {
                         val idx = row + x

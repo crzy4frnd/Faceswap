@@ -39,8 +39,10 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -941,7 +943,8 @@ object NativeFaceSwapEngine {
         warmth: Float,
         highlights: Float = 0f,
         shadows: Float = 0f,
-        hue: Float = 0f
+        hue: Float = 0f,
+        skinGamma: Float = 1f
     ) {
         val w = patch.width
         val h = patch.height
@@ -958,6 +961,8 @@ object NativeFaceSwapEngine {
         val warmB = -warmth * 0.60f
         val hiShift = highlights * 1.10f
         val shShift = shadows * 1.15f
+        val clampedGamma = skinGamma.coerceIn(0.54f, 1.68f)
+        val applyGamma = abs(clampedGamma - 1f) > 0.015f
         val applyHue = abs(hue) >= 0.4f
         val hueRad = Math.toRadians(hue.coerceIn(-45f, 45f).toDouble())
         val cosH = cos(hueRad).toFloat()
@@ -973,16 +978,25 @@ object NativeFaceSwapEngine {
             val b0 = Color.blue(c).toFloat()
 
             val lumNorm = (0.299f * r0 + 0.587f * g0 + 0.114f * b0) / 255f
-            // Smoothstep shadow protection: keeps eyes/brows dark & crisp (0.14 @ black -> 1.0 @ skin midtones)
-            val st = ((lumNorm - 0.08f) / 0.28f).coerceIn(0f, 1f)
-            val skinWeight = 0.14f + 0.86f * (st * st * (3f - 2f * st))
+            // Smoothstep shadow protection: keeps pupils & lashes anchored black (0.12 @ black -> 1.0 @ skin shadows/midtones)
+            val st = ((lumNorm - 0.05f) / 0.22f).coerceIn(0f, 1f)
+            val skinWeight = 0.12f + 0.88f * (st * st * (3f - 2f * st))
             // Soft highlight roll-off near pure white specular spots so forehead never blows out flat
-            val ht = ((lumNorm - 0.78f) / 0.22f).coerceIn(0f, 1f)
-            val hiCompress = 1f - 0.25f * ht
+            val ht = ((lumNorm - 0.80f) / 0.20f).coerceIn(0f, 1f)
+            val hiCompress = 1f - 0.22f * ht
 
-            val effRg = 1f + (rGain - 1f) * skinWeight * hiCompress
-            val effGg = 1f + (gGain - 1f) * skinWeight * hiCompress
-            val effBg = 1f + (bGain - 1f) * skinWeight * hiCompress
+            // Gamma luminance curve anchors 0 & 255 while lifting/lowering skin midtones naturally
+            val gammaScale = if (applyGamma && lumNorm > 0.025f) {
+                val targetLumNorm = lumNorm.toDouble().pow(clampedGamma.toDouble()).toFloat()
+                val rawScale = targetLumNorm / lumNorm
+                1f + (rawScale - 1f) * skinWeight
+            } else {
+                1f
+            }
+
+            val effRg = gammaScale * (1f + (rGain - 1f) * skinWeight * hiCompress)
+            val effGg = gammaScale * (1f + (gGain - 1f) * skinWeight * hiCompress)
+            val effBg = gammaScale * (1f + (bGain - 1f) * skinWeight * hiCompress)
 
             // Highlights & Shadows selective tonal curve (keeps true black pupils anchored)
             val shadowMask = ((0.52f - lumNorm) / 0.44f).coerceIn(0f, 1f) * ((lumNorm - 0.02f) / 0.08f).coerceIn(0f, 1f)
@@ -1106,37 +1120,41 @@ object NativeFaceSwapEngine {
         val rGain: Float
         val gGain: Float
         val bGain: Float
+        val skinGamma: Float
         if (targetSkinRgb != null) {
-            val srcCenterX = (sL + sR) / 2
-            val srcCenterY = (sT + (sB - sT) * 0.44f).toInt()
-            val (sr, sg, sb) = sampleFacialSkinOnlyRgb(
-                srcBitmap,
-                srcCenterX,
-                srcCenterY,
-                max(4, (sR - sL) / 4),
-                max(4, (sB - sT) / 5)
-            )
+            // Sample trimmed midtone donor skin across cheeks & mid-face (avoids bright nose specular or dark hair bias)
+            val midCxNorm = (metrics.cropLeft + metrics.cropRight) * 0.5f
+            val midCyNorm = metrics.cropTop + (metrics.cropBottom - metrics.cropTop) * 0.52f
+            val cheekSpanNorm = ((metrics.cropRight - metrics.cropLeft) * 0.16f).coerceIn(0.03f, 0.14f)
+            val (lR, lG, lB) = sampleSkinPatchReferenceRgb(srcBitmap, (midCxNorm - cheekSpanNorm).coerceIn(0f, 1f), midCyNorm, 0.045f)
+            val (rR, rG, rB) = sampleSkinPatchReferenceRgb(srcBitmap, (midCxNorm + cheekSpanNorm).coerceIn(0f, 1f), midCyNorm, 0.045f)
+            val sr = (lR + rR) * 0.5f
+            val sg = (lG + rG) * 0.5f
+            val sb = (lB + rB) * 0.5f
             val (tr, tg, tb) = targetSkinRgb
-            val srcLum = 0.299f * sr + 0.587f * sg + 0.114f * sb
-            val dstLum = 0.299f * tr + 0.587f * tg + 0.114f * tb
-            val lumRatio = dstLum / max(40f, srcLum)
+            val srcLum = (0.299f * sr + 0.587f * sg + 0.114f * sb).coerceIn(28f, 240f)
+            val dstLum = (0.299f * tr + 0.587f * tg + 0.114f * tb).coerceIn(28f, 244f)
 
-            if (isManualSkinReference) {
-                val rawR = tr / max(40f, sr)
-                val rawG = tg / max(36f, sg)
-                val rawB = tb / max(32f, sb)
-                rGain = (rawR * 0.86f + lumRatio * 0.14f).coerceIn(0.65f, 1.48f)
-                gGain = (rawG * 0.86f + lumRatio * 0.14f).coerceIn(0.65f, 1.48f)
-                bGain = (rawB * 0.86f + lumRatio * 0.14f).coerceIn(0.62f, 1.46f)
-            } else {
-                rGain = (tr / max(45f, sr)).coerceIn(0.76f, 1.36f)
-                gGain = (tg / max(42f, sg)).coerceIn(0.76f, 1.36f)
-                bGain = (tb / max(38f, sb)).coerceIn(0.74f, 1.34f)
-            }
+            val srcNorm = (srcLum / 255f).coerceIn(0.10f, 0.94f)
+            val dstNorm = (dstLum / 255f).coerceIn(0.10f, 0.96f)
+            val rawGamma = (ln(dstNorm.toDouble()) / ln(srcNorm.toDouble())).toFloat()
+            val gammaWeight = if (isManualSkinReference) 0.92f else 0.78f
+            skinGamma = (1f + (rawGamma - 1f) * gammaWeight).coerceIn(0.54f, 1.65f)
+
+            // Chromatic white-balance ratios normalized by luminance ratio so color hue shifts cleanly without double-scaling luminance
+            val lumRatio = dstLum / srcLum
+            val normTr = tr / max(0.35f, lumRatio)
+            val normTg = tg / max(0.35f, lumRatio)
+            val normTb = tb / max(0.35f, lumRatio)
+            val chromaBlend = if (isManualSkinReference) 0.88f else 0.72f
+            rGain = (1f + ((normTr / max(32f, sr)) - 1f) * chromaBlend).coerceIn(0.72f, 1.38f)
+            gGain = (1f + ((normTg / max(32f, sg)) - 1f) * chromaBlend).coerceIn(0.72f, 1.38f)
+            bGain = (1f + ((normTb / max(28f, sb)) - 1f) * chromaBlend).coerceIn(0.68f, 1.42f)
         } else {
             rGain = 1.0f
             gGain = 1.0f
             bGain = 1.0f
+            skinGamma = 1.0f
         }
 
         applyShadowPreservingColorGrade(
@@ -1150,7 +1168,8 @@ object NativeFaceSwapEngine {
             warmth = warmth,
             highlights = highlights,
             shadows = shadows,
-            hue = hue
+            hue = hue,
+            skinGamma = skinGamma
         )
 
         applyClaritySharpening(patch, clarityAmount = (clarity / 100f).coerceIn(-0.45f, 0.85f))
@@ -1530,16 +1549,16 @@ object NativeFaceSwapEngine {
                     sg.toInt().coerceIn(0, 255),
                     sb.toInt().coerceIn(0, 255)
                 )
-                val cavX = targetEyeMidX * 0.62f + lm.nose.x * 0.38f
-                val cavY = targetEyeMidY * 0.68f + lm.lips.y * 0.32f
-                val cavRx = max(10f, eyeDist * 0.74f * faceAdj.scale)
-                val cavRy = max(12f, abs(lm.lips.y - targetEyeMidY) * 0.80f * faceAdj.scale)
+                val cavX = targetEyeMidX * 0.56f + lm.nose.x * 0.44f
+                val cavY = targetEyeMidY * 0.58f + lm.lips.y * 0.42f
+                val cavRx = max(12f, eyeDist * 0.82f * faceAdj.scale)
+                val cavRy = max(14f, abs(lm.chin.y - targetEyeMidY) * 0.72f * faceAdj.scale)
                 val cavShader = RadialGradient(
                     0f,
                     0f,
                     1f,
                     intArrayOf(cavityColor, cavityColor, cavityTrans),
-                    floatArrayOf(0f, 0.58f, 1f),
+                    floatArrayOf(0f, 0.55f, 1f),
                     Shader.TileMode.CLAMP
                 )
                 val cavPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

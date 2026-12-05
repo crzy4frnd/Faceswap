@@ -296,8 +296,8 @@ object MlKitLayerSegmentationEngine {
             } else {
                 -eyeDist * 0.30f
             }
-            val foreCutRotY = (highestBrowRotY - eyeDist * (0.14f - clampedCutShift * 1.15f))
-                .coerceIn(-bh * 0.50f, -eyeDist * 0.10f)
+            val foreCutRotY = (highestBrowRotY - eyeDist * (0.16f - clampedCutShift * 1.15f))
+                .coerceIn(-bh * 0.50f, -eyeDist * 0.12f)
 
             val faceHalfWRot = max(18f, bw * 0.52f)
             val browLutSpanX = faceHalfWRot * 1.35f
@@ -485,7 +485,7 @@ object MlKitLayerSegmentationEngine {
 
                     val archedCutRotY = min(
                         foreCutRotY - uAbs * (eyeDist * 0.055f),
-                        colBrowCeiling - eyeDist * 0.06f
+                        colBrowCeiling - eyeDist * 0.08f
                     )
 
                     // Smooth elliptical inner-face T-zone + eyebrow shields (keeps glabella open for bindi/maang tikka!)
@@ -657,8 +657,8 @@ object MlKitLayerSegmentationEngine {
                         }
                         val inUpperOrTempleHair = inUpperHair || inSideTempleHair
                         val passHairPerson = pConf > 0.14f || rVal <= 0.98f || aiHairConf > 0.50f
-                        // Reject bright background fringe bleeding through wispy curly hair at perimeter
-                        val isBrightBgHalo = rVal > 0.84f && tLum > 192f && pConf < 0.44f && aiHairConf < 0.56f
+                        // Reject bright background fringe bleeding through wispy hair while preserving white/cream bridal hijabs
+                        val isBrightBgHalo = rVal > 0.88f && tLum > 200f && pConf < 0.28f && aiHairConf < 0.52f
                         if (inUpperOrTempleHair && passHairPerson && !isBrightBgHalo) {
                             val hairDist = if (hasHairSample) {
                                 abs(r - hairRefR) + abs(g - hairRefG) + abs(b - hairRefB)
