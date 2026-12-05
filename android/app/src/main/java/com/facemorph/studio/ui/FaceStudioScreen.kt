@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -197,6 +198,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
     val latestSegmentedLayers by rememberUpdatedState(segmentedLayers)
     val latestAdj by rememberUpdatedState(adj)
     val latestIsDeckExpanded by rememberUpdatedState(isDeckExpanded)
+    val latestCanShowLayerBox by rememberUpdatedState(activeDeckTab == 2 || viewModel.showFloatingLayersPanel)
 
     var pendingTargetCameraFile by remember { mutableStateOf<File?>(null) }
     var pendingFaceCameraFile by remember { mutableStateOf<File?>(null) }
@@ -454,7 +456,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                 var layerCenterScreen = Offset.Zero
                                 val selLayerOnDown = latestSelectedLayerId
                                 val bmpOnDown = latestTargetBmp
-                                if (selLayerOnDown != null && bmpOnDown != null && !latestCutoutMode && !latestSamplingMode && !latestShowMesh) {
+                                if (latestCanShowLayerBox && selLayerOnDown != null && bmpOnDown != null && !latestCutoutMode && !latestSamplingMode && !latestShowMesh) {
                                     val boxImg = getLayerBoxInImageSpace(selLayerOnDown, latestFaces, latestSelectedFaceId, latestSegmentedLayers, latestAdj)
                                     if (boxImg != null) {
                                         val bw = bmpOnDown.width.toFloat()
@@ -820,8 +822,8 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                         }
                     }
 
-                    // Draw interactive transform box around selected Cutout / Face layer
-                    val selBoxImg = if (!isCutoutBrush && !isSamplingSkin && !adj.showGeometricMesh && !isFullScreen && !isPeekingOriginal) {
+                    // Draw interactive transform box around selected Cutout / Face layer (Cutout tab or Layers drawer open)
+                    val selBoxImg = if ((activeDeckTab == 2 || viewModel.showFloatingLayersPanel) && !isCutoutBrush && !isSamplingSkin && !adj.showGeometricMesh && !isFullScreen && !isPeekingOriginal) {
                         getLayerBoxInImageSpace(viewModel.selectedLayerId, faces, viewModel.selectedFaceId, segmentedLayers, adj)
                     } else null
                     if (selBoxImg != null) {
@@ -915,7 +917,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                     }
 
                     adj.manualSkinPatch?.let { patch ->
-                        if (isSamplingSkin || activeDeckTab == 1) {
+                        if (isSamplingSkin) {
                             val px = left + patch.normX * drawW
                             val py = top + patch.normY * drawH
                             val patchRadiusPx = (patch.radiusRatio * min(drawW, drawH)).coerceAtLeast(14f)
@@ -1714,9 +1716,9 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(220.dp)
+                                .heightIn(min = 120.dp, max = 285.dp)
                                 .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             orderedStackIds.forEach { layerId ->
                                 val isFace = layerId == "layer-face"
@@ -1772,7 +1774,7 @@ fun FaceStudioScreen(viewModel: StudioViewModel) {
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .height(44.dp)
+                                                    .height(38.dp)
                                                     .clip(RoundedCornerShape(7.dp))
                                                     .background(Color(0xFF0F172A)),
                                                 contentAlignment = Alignment.Center

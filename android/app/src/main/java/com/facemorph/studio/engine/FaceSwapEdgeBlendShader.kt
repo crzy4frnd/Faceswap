@@ -137,11 +137,17 @@ object FaceSwapEdgeBlendShader {
         for (y in 0 until h) {
             val ny = (y - halfH) * ryInv
             val jawTaper = if (ny > 0.14f) (1f - (ny - 0.14f) * 0.14f).coerceIn(0.84f, 1f) else 1f
-            val uY = y * hInv - cyAnchor
+            val vPos = y * hInv
+            val uY = vPos - cyAnchor
+            val borderY = min(vPos, 1f - vPos)
             val row = y * w
             for (x in 0 until w) {
-                val r = if (contourLut != null) {
-                    val uX = x * wInv - cxAnchor
+                val uPos = x * wInv
+                val borderMin = min(min(uPos, 1f - uPos), borderY)
+                // Always feather cleanly to alpha=0 before hitting the rectangular bitmap boundary
+                val borderR = (1f - (borderMin - 0.025f) / 0.065f).coerceIn(0f, 1.2f)
+                val contourR = if (contourLut != null) {
+                    val uX = uPos - cxAnchor
                     val dist = hypot(uX.toDouble(), uY.toDouble()).toFloat()
                     var angDeg = Math.toDegrees(atan2(uY.toDouble(), uX.toDouble())).toFloat()
                     if (angDeg < 0f) angDeg += 360f
@@ -152,7 +158,7 @@ object FaceSwapEdgeBlendShader {
                     val nx = ((x - halfW) * rxInv) / jawTaper
                     sqrt(nx * nx + ny * ny)
                 }
-                rNormGrid[row + x] = r
+                rNormGrid[row + x] = max(contourR, borderR)
             }
         }
 
@@ -679,9 +685,9 @@ object FaceSwapEdgeBlendShader {
                     dLeftBrow > 1.15f &&
                     dRightBrow > 1.15f
                 if (inNathZone) {
-                    val isBrightPearl = tLum > max(184f, targetSkinLum + 24f) && (tGrad > 7.5f || tSat < 0.24f) && colorDist > 24f && (dLip > 1.05f || tLum > targetSkinLum + 32f)
+                    val isBrightPearl = tLum > max(188f, targetSkinLum + 26f) && tGrad > 11.5f && colorDist > 28f && (dLip > 1.08f || tGrad > 16f)
                     val isGoldNath = tR > targetSkinR * 0.80f && (tR - tB) > 30f && colorDist > 30f && tLum > 78f && (tGrad > 10.5f || (tSat > 0.34f && tLum > targetSkinLum * 0.84f)) && (dLip > 1.08f || tGrad > 14f)
-                    val isGemDrop = tSat > 0.44f && colorDist > 48f && tGrad > 8f && dLip > 1.18f
+                    val isGemDrop = tSat > 0.44f && colorDist > 48f && tGrad > 9.5f && dLip > 1.18f
                     val isFiligreeArc = tGrad > 14f && colorDist > 38f && tLum > targetSkinLum * 0.78f && dLip > 1.12f
                     if (isBrightPearl || isGoldNath || isGemDrop || isFiligreeArc) {
                         nathReveal = max(tGrad / 22f, colorDist / 60f).coerceIn(0.74f, 1f)
@@ -881,7 +887,7 @@ object FaceSwapEdgeBlendShader {
             var ang = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
             if (ang < 0f) ang += 360f
             angles[i] = ang
-            radii[i] = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceIn(0.18f, 0.68f)
+            radii[i] = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceIn(0.18f, 0.485f)
         }
 
         // Sort points by angle around contour anchor so linear angular interpolation works on any vertex order
@@ -912,7 +918,7 @@ object FaceSwapEdgeBlendShader {
             if (q < a0) q += 360f
             val span = max(1e-3f, a1 - a0)
             val t = ((q - a0) / span).coerceIn(0f, 1f)
-            lut[b] = (sortedR[p0] + (sortedR[p1] - sortedR[p0]) * t) * 1.01f
+            lut[b] = (sortedR[p0] + (sortedR[p1] - sortedR[p0]) * t) * 0.96f
         }
         return lut
     }
