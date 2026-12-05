@@ -558,7 +558,7 @@ object MlKitLayerSegmentationEngine {
                             (dLip > 1.02f || tGrad > 13f)
                         val isSilverNathFiligree = sat < 0.22f &&
                             tLum > skinLum + 22f &&
-                            tGrad > if (inNoseTipMidline) 14.5f else 9.5f &&
+                            tGrad > (if (inNoseTipMidline) 14.5f else 9.5f) &&
                             colorDist > 28f &&
                             dLip > 1.10f &&
                             dNostril > 1.12f
