@@ -55,7 +55,7 @@ object NativeFaceSwapEngine {
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setMinFaceSize(0.03f)
+            .setMinFaceSize(0.07f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -342,22 +342,138 @@ object NativeFaceSwapEngine {
         )
     }
 
-    suspend fun detectFaces(bitmap: Bitmap, defaultProfileId: String? = null): List<DetectedFaceData> {
-        val rawFull = detectRawFaces(bitmap)
-        if (rawFull.isNotEmpty()) {
-            return rawFull.mapIndexed { idx, f ->
-                mapMlKitFace(f, idx, defaultProfileId, 0f, 0f, 1f)
-            }
+    private fun validateAndScoreDetectedFace(
+        bitmap: Bitmap,
+        f: com.google.mlkit.vision.face.Face,
+        offsetX: Float,
+        offsetY: Float,
+        invScale: Float
+    ): Pair<DetectedFaceData, Float>? {
+        val b = f.boundingBox
+        val bLeft = offsetX + b.left * invScale
+        val bTop = offsetY + b.top * invScale
+        val bRight = offsetX + b.right * invScale
+        val bBottom = offsetY + b.bottom * invScale
+        val bw = bRight - bLeft
+        val bh = bBottom - bTop
+        if (bw < 24f || bh < 24f) return null
+        val aspect = bw / bh
+        if (aspect < 0.48f || aspect > 1.55f) return null
+
+        val rawLe = f.getLandmark(FaceLandmark.LEFT_EYE)?.position?.let { PointF(offsetX + it.x * invScale, offsetY + it.y * invScale) }
+        val rawRe = f.getLandmark(FaceLandmark.RIGHT_EYE)?.position?.let { PointF(offsetX + it.x * invScale, offsetY + it.y * invScale) }
+        val (viewerLe, viewerRe) = orderViewerEyes(rawLe, rawRe)
+        val hasBothEyes = viewerLe != null && viewerRe != null
+        val singleEye = viewerLe ?: viewerRe
+
+        val nosePos = f.getLandmark(FaceLandmark.NOSE_BASE)?.position?.let { PointF(offsetX + it.x * invScale, offsetY + it.y * invScale) }
+        val mouthPos = f.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position?.let { PointF(offsetX + it.x * invScale, offsetY + it.y * invScale) }
+        val contourSize = f.getContour(FaceContour.FACE)?.points?.size ?: 0
+        val eyeContourCount = (f.getContour(FaceContour.LEFT_EYE)?.points?.size ?: 0) +
+            (f.getContour(FaceContour.RIGHT_EYE)?.points?.size ?: 0)
+        val lipContourCount = (f.getContour(FaceContour.UPPER_LIP_TOP)?.points?.size ?: 0) +
+            (f.getContour(FaceContour.LOWER_LIP_BOTTOM)?.points?.size ?: 0)
+
+        val isStrongProfileSingleEye = !hasBothEyes &&
+            singleEye != null &&
+            nosePos != null &&
+            mouthPos != null &&
+            contourSize >= 18 &&
+            abs(f.headEulerAngleY) > 22f
+        if (!hasBothEyes && !isStrongProfileSingleEye) return null
+
+        if (nosePos == null && mouthPos == null) return null
+        if (contourSize < 14 && (nosePos == null || mouthPos == null)) return null
+
+        val eyeDist: Float
+        val eyeMidX: Float
+        val eyeMidY: Float
+        if (viewerLe != null && viewerRe != null) {
+            eyeDist = hypot((viewerRe.x - viewerLe.x).toDouble(), (viewerRe.y - viewerLe.y).toDouble()).toFloat()
+            if (eyeDist < bw * 0.16f || eyeDist > bw * 0.80f) return null
+            if (abs(viewerRe.y - viewerLe.y) > eyeDist * 0.72f) return null
+            eyeMidX = (viewerLe.x + viewerRe.x) * 0.5f
+            eyeMidY = (viewerLe.y + viewerRe.y) * 0.5f
+        } else {
+            eyeDist = bw * 0.42f
+            eyeMidX = ((singleEye?.x ?: (bLeft + bw * 0.5f)) + (nosePos?.x ?: (bLeft + bw * 0.5f))) * 0.5f
+            eyeMidY = singleEye?.y ?: (bTop + bh * 0.38f)
         }
 
-        // Zoomed upper-body & portrait ROI retries for full-body portraits (never fabricate fake chest boxes)
+        if (nosePos != null) {
+            if (nosePos.y < eyeMidY - eyeDist * 0.10f || nosePos.y > bBottom + bh * 0.12f) return null
+            if (abs(nosePos.x - eyeMidX) > bw * 0.48f) return null
+        }
+        if (mouthPos != null) {
+            if (mouthPos.y < eyeMidY + eyeDist * 0.24f || mouthPos.y > bBottom + bh * 0.16f) return null
+            if (nosePos != null && mouthPos.y < nosePos.y - eyeDist * 0.05f) return null
+        }
+
+        // Verify cheek / nose-bridge pixels contain plausible human skin in YCbCr + RGB rather than wicker weave, cushions, or foliage
+        val xStart = (eyeMidX - eyeDist * 0.56f).toInt().coerceIn(0, bitmap.width - 1)
+        val xEnd = (eyeMidX + eyeDist * 0.56f).toInt().coerceIn(xStart, bitmap.width - 1)
+        val yStart = (eyeMidY + eyeDist * 0.08f).toInt().coerceIn(0, bitmap.height - 1)
+        val yEnd = (mouthPos?.y ?: (eyeMidY + eyeDist * 0.78f)).toInt().coerceIn(yStart, bitmap.height - 1)
+        var skinHits = 0
+        var totalSamples = 0
+        var darkGapSamples = 0
+        for (sy in 0..4) {
+            val py = yStart + ((yEnd - yStart) * sy) / 4
+            for (sx in 0..4) {
+                val px = xStart + ((xEnd - xStart) * sx) / 4
+                val c = bitmap.getPixel(px, py)
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val bCh = Color.blue(c)
+                val lum = 0.299f * r + 0.587f * g + 0.114f * bCh
+                val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * bCh
+                val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * bCh
+                totalSamples++
+                if (lum < 34f && sy <= 2) darkGapSamples++
+                val isYCbCrSkin = lum in 38f..246f && cb in 74f..131f && cr in 132f..179f
+                val isStudioSkin = r > 48 && lum in 40f..246f && r >= g - 4 && r >= bCh + 4 && g >= bCh - 6
+                val isPaleStudioSkin = lum in 68f..242f && abs(r - g) < 20 && r >= bCh - 2
+                if (isYCbCrSkin || isStudioSkin || isPaleStudioSkin) {
+                    skinHits++
+                }
+            }
+        }
+        val skinFraction = skinHits.toFloat() / max(1, totalSamples)
+        if (skinFraction < 0.38f) return null
+        if (isStrongProfileSingleEye && skinFraction < 0.42f) return null
+        // Reject heavy dark woven lattice patterns on upper cheeks unless backed by strong eye/lip contours
+        if (darkGapSamples >= 6 && (eyeContourCount + lipContourCount) < 16) return null
+
+        val mapped = mapMlKitFace(f, 0, null, offsetX, offsetY, invScale)
+        var landmarkCount = if (hasBothEyes) 2 else 1
+        if (nosePos != null) landmarkCount++
+        if (mouthPos != null) landmarkCount++
+        val score = landmarkCount * 100f +
+            min(36, contourSize) * 1.5f +
+            min(32, eyeContourCount + lipContourCount) * 1.2f +
+            skinFraction * 65f +
+            min(bw, bh) * 0.12f
+        return mapped to score
+    }
+
+    suspend fun detectFaces(bitmap: Bitmap, defaultProfileId: String? = null): List<DetectedFaceData> {
+        val candidates = ArrayList<Pair<DetectedFaceData, Float>>(8)
+
+        val rawFull = detectRawFaces(bitmap)
+        for (f in rawFull) {
+            validateAndScoreDetectedFace(bitmap, f, 0f, 0f, 1f)?.let { candidates.add(it) }
+        }
+
+        // Also run zoomed portrait ROIs when no valid face was found OR when faces are small (full-body portraits)
         val bw = bitmap.width
         val bh = bitmap.height
-        if (bw >= 96 && bh >= 96) {
+        val maxValidWidth = candidates.maxOfOrNull { it.first.boxRight - it.first.boxLeft } ?: 0f
+        val needZoomedPortraitScan = candidates.isEmpty() || maxValidWidth < bw * 0.22f
+        if (needZoomedPortraitScan && bw >= 96 && bh >= 96) {
             val roiBoxes = listOf(
-                floatArrayOf(0.15f, 0.0f, 0.85f, 0.58f),
-                floatArrayOf(0.0f, 0.0f, 1.0f, 0.52f),
-                floatArrayOf(0.10f, 0.12f, 0.90f, 0.72f)
+                floatArrayOf(0.12f, 0.0f, 0.88f, 0.60f),
+                floatArrayOf(0.0f, 0.0f, 1.0f, 0.54f),
+                floatArrayOf(0.08f, 0.12f, 0.92f, 0.76f)
             )
             for (roi in roiBoxes) {
                 val x0 = (bw * roi[0]).toInt().coerceIn(0, bw - 48)
@@ -380,14 +496,47 @@ object NativeFaceSwapEngine {
                 val found = detectRawFaces(scanBmp)
                 if (scanBmp !== crop) scanBmp.recycle()
                 if (crop !== bitmap) crop.recycle()
-                if (found.isNotEmpty()) {
-                    return found.mapIndexed { idx, f ->
-                        mapMlKitFace(f, idx, defaultProfileId, x0.toFloat(), y0.toFloat(), invScale)
+                for (f in found) {
+                    validateAndScoreDetectedFace(bitmap, f, x0.toFloat(), y0.toFloat(), invScale)?.let {
+                        candidates.add(it.first to (it.second + 15f))
                     }
                 }
             }
         }
-        return emptyList()
+
+        if (candidates.isEmpty()) return emptyList()
+
+        // Deduplicate overlapping detections from full-res + zoomed ROIs, keeping highest-quality detection
+        val sorted = candidates.sortedByDescending { it.second }
+        val deduped = ArrayList<DetectedFaceData>(sorted.size)
+        for ((cand, _) in sorted) {
+            val cCx = (cand.boxLeft + cand.boxRight) * 0.5f
+            val cCy = (cand.boxTop + cand.boxBottom) * 0.5f
+            val cSize = max(cand.boxRight - cand.boxLeft, cand.boxBottom - cand.boxTop)
+            val overlapsExisting = deduped.any { ex ->
+                val exCx = (ex.boxLeft + ex.boxRight) * 0.5f
+                val exCy = (ex.boxTop + ex.boxBottom) * 0.5f
+                val exSize = max(ex.boxRight - ex.boxLeft, ex.boxBottom - ex.boxTop)
+                val dist = hypot((cCx - exCx).toDouble(), (cCy - exCy).toDouble()).toFloat()
+                val iL = max(cand.boxLeft, ex.boxLeft)
+                val iT = max(cand.boxTop, ex.boxTop)
+                val iR = min(cand.boxRight, ex.boxRight)
+                val iB = min(cand.boxBottom, ex.boxBottom)
+                val inter = max(0f, iR - iL) * max(0f, iB - iT)
+                val areaMin = max(1f, min((cand.boxRight - cand.boxLeft) * (cand.boxBottom - cand.boxTop), (ex.boxRight - ex.boxLeft) * (ex.boxBottom - ex.boxTop)))
+                dist < max(cSize, exSize) * 0.45f || (inter / areaMin) > 0.35f
+            }
+            if (!overlapsExisting) {
+                deduped.add(cand)
+            }
+        }
+
+        return deduped.mapIndexed { idx, face ->
+            face.copy(
+                id = "face-$idx",
+                assignedProfileId = defaultProfileId
+            )
+        }
     }
 
     fun computeVisualSignature(
